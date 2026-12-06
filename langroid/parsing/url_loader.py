@@ -324,7 +324,11 @@ class TrafilaturaCrawler(BaseCrawler):
                     )
                     if self.config.format in ["xml", "html"]:
                         # heading_style="ATX" for markdown headings, i.e. #, ##, etc.
-                        text = md.markdownify(text, heading_style="ATX")
+                        # `trafilatura.extract` returns `str | None`, and
+                        # markdownify ships type hints since 1.x that require
+                        # `str`; `or ""` keeps the previous empty result for an
+                        # extraction that yielded nothing.
+                        text = md.markdownify(text or "", heading_style="ATX")
                     if text is None and result is not None and isinstance(result, str):
                         text = result
                     if text:
