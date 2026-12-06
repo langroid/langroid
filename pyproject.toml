@@ -1,6 +1,6 @@
 [project]
 name = "langroid"
-version = "0.70.8"
+version = "0.71.0"
 authors = [
     {name = "Prasad Chalasani", email = "pchalasani@gmail.com"},
 ]
