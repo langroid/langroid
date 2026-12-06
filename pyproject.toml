@@ -51,7 +51,7 @@ dependencies = [
     "pygithub<2.0.0,>=1.58.1",
     "pygments<3.0.0,>=2.15.1",
     "pyparsing<4.0.0,>=3.0.9",
-    "pypdfium2<5.0.0,>=4.30.0",
+    "pypdfium2<6.0.0,>=4.30.0",
     "pytest-rerunfailures<16.0,>=15.0",
     "python-dotenv>=1.0.0,<2.0.0",
     "python-magic<1.0.0,>=0.4.27",
@@ -133,7 +133,7 @@ all = [
     "litellm<2.0.0,>=1.30.1",
     "chainlit<3.0.0,>=2.0.1",
     "python-socketio<6.0.0,>=5.11.0",
-    "fastembed<0.4.0,>=0.3.1",
+    "fastembed<0.10.0,>=0.3.1",
     "pgvector>=0.3.6",
     "psycopg2-binary>=2.9.10",
     "marker-pdf",
@@ -157,7 +157,7 @@ pymupdf4llm = [
 ]
 
 pypdfium2 = [
-    "pypdfium2<5.0.0,>=4.30.0",
+    "pypdfium2<6.0.0,>=4.30.0",
 ]
 
 pdf-parsers = [
@@ -269,7 +269,7 @@ meilisearch = [
 ]
 
 fastembed = [
-    "fastembed<0.4.0,>=0.3.1",
+    "fastembed<0.10.0,>=0.3.1",
 ]
 google-genai = [
     "google-genai>=1.0.0",
@@ -413,6 +413,17 @@ files=["langroid/*"]
 plugins = [
     "pydantic.mypy"
 ]
+
+# numpy 2.x ships stubs that use PEP 695 `type X = ...` statements, which mypy
+# refuses to parse while `python_version` targets 3.11 -- it reports a syntax
+# error inside numpy/__init__.pyi and stops before checking any langroid file.
+# The lock resolves numpy 2.x on python >= 3.13, so this bites the 3.13 lint
+# job only. Skipping numpy's own module bodies keeps the gate on langroid's
+# code at the 3.11 target, which is the floor langroid actually supports.
+[[tool.mypy.overrides]]
+module = "numpy.*"
+follow_imports = "skip"
+follow_imports_for_stubs = true
 
 [tool.ruff]
 line-length = 88

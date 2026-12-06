@@ -322,8 +322,16 @@ class TrafilaturaCrawler(BaseCrawler):
                         output_format=self.config.format,
                         with_metadata=True,  # Title, date, author... at start of text
                     )
-                    if self.config.format in ["xml", "html"]:
+                    if text is not None and self.config.format in ["xml", "html"]:
                         # heading_style="ATX" for markdown headings, i.e. #, ##, etc.
+                        # The `text is not None` guard is load-bearing twice
+                        # over. markdownify types its first argument `str` as
+                        # of 1.x (and raises TypeError on None in every
+                        # version), while `trafilatura.extract` returns
+                        # `str | None` -- it yields None for a page it cannot
+                        # extract, e.g. one with only a <title>. Skipping the
+                        # conversion leaves `text` None, so the raw-response
+                        # fallback just below can do its job instead.
                         text = md.markdownify(text, heading_style="ATX")
                     if text is None and result is not None and isinstance(result, str):
                         text = result
