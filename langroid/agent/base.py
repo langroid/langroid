@@ -1911,8 +1911,6 @@ class Agent(ABC):
         # bypass the LLM and directly invoke such a handler
         # (GHSA-gjgq-w2m6-wr5q).
         tools = self._filter_user_origin_tools(msg, tools)
-        if len(tools) > 1 and not self.config.allow_multiple_tools:
-            return self.to_ChatDocument("ERROR: Use ONE tool at a time!")
         if len(tools) == 0:
             fallback_result = self.handle_message_fallback(msg)
             if fallback_result is None:
@@ -1921,10 +1919,20 @@ class Agent(ABC):
                 fallback_result,
                 chat_doc=msg if isinstance(msg, ChatDocument) else None,
             )
-        chat_doc = msg if isinstance(msg, ChatDocument) else None
 
-        results = self._get_multiple_orch_tool_errs(tools)
+        results: List[str | ChatDocument | None] = []
+        # The error must be built once PER TOOL and go through
+        # `_handle_message_final`, exactly as on the sync path: with OpenAI
+        # tool-calls that is what answers every `tool_call_id`. Returning a
+        # single error document instead left the other calls unanswered, and
+        # the next request -- an assistant message with `tool_calls` and no
+        # matching `tool` messages -- is rejected by the OpenAI API (#1305).
+        if len(tools) > 1 and not self.config.allow_multiple_tools:
+            results = ["ERROR: Use ONE tool at a time!"] * len(tools)
         if not results:
+            results = self._get_multiple_orch_tool_errs(tools)
+        if not results:
+            chat_doc = msg if isinstance(msg, ChatDocument) else None
             results = [
                 await self.handle_tool_message_async(t, chat_doc=chat_doc)
                 for t in tools
