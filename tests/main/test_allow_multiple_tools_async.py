@@ -129,12 +129,25 @@ def _parallel_calls_agent(requests: List[Dict[str, Any]]) -> lr.ChatAgent:
     return agent
 
 
-def _answered_tool_call_ids(request_body: Dict[str, Any]) -> List[str]:
-    """The `tool_call_id`s answered by `tool` messages in a request body."""
+def _tool_answers(request_body: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """The (`tool_call_id`, content) pairs answered by `tool` messages."""
     return [
-        m["tool_call_id"]
+        (m["tool_call_id"], m.get("content"))
         for m in request_body["messages"]
         if m.get("role") == "tool" and m.get("tool_call_id") is not None
+    ]
+
+
+def _assert_both_calls_refused(request_body: Dict[str, Any]) -> None:
+    """Both parallel calls are answered, and answered with the REFUSAL.
+
+    Asserting the content matters: a build that simply ran both tools would
+    also answer both ids (with "9" and "16"), so the ids alone do not pin the
+    refusal.
+    """
+    assert _tool_answers(request_body) == [
+        (FIRST_CALL_ID, MULTI_TOOL_ERROR),
+        (SECOND_CALL_ID, MULTI_TOOL_ERROR),
     ]
 
 
@@ -163,7 +176,7 @@ def test_multiple_tool_calls_refused_per_call_id_sync() -> None:
         task.run("What are the squares of 3 and 4?", turns=3)
 
     assert len(requests) >= 2, "the agent never sent a second request"
-    assert _answered_tool_call_ids(requests[1]) == [FIRST_CALL_ID, SECOND_CALL_ID]
+    _assert_both_calls_refused(requests[1])
 
 
 @pytest.mark.asyncio
@@ -177,9 +190,9 @@ async def test_multiple_tool_calls_refused_per_call_id_async() -> None:
         await task.run_async("What are the squares of 3 and 4?", turns=3)
 
     assert len(requests) >= 2, "the agent never sent a second request"
-    # before the fix this was [] -- the refusal went back as a `user` message,
-    # and the OpenAI API rejects such a request.
-    assert _answered_tool_call_ids(requests[1]) == [FIRST_CALL_ID, SECOND_CALL_ID]
+    # before the fix there were no `tool` answers at all -- the refusal went
+    # back as a `user` message, and the OpenAI API rejects such a request.
+    _assert_both_calls_refused(requests[1])
     roles = [m.get("role") for m in requests[1]["messages"]]
     assert "user" not in roles[2:], f"refusal sent as a user message: {roles}"
 
