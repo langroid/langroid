@@ -740,12 +740,18 @@ class Agent(ABC):
                     [] if msg is None or isinstance(msg, str) else msg.metadata.tool_ids
                 ),
                 # content echo (#1035): a string result derived from handling
-                # a tainted msg -- or produced by a tainted tool riding an
+                # a user-origin msg -- or produced by a tainted tool riding an
                 # untainted msg -- stays tainted, so tool JSON echoed into it
-                # cannot be laundered into a trusted AGENT doc.
+                # cannot be laundered into a trusted AGENT doc. Read the full
+                # user-origin predicate rather than the taint flag alone: an
+                # application-constructed USER ChatDocument has `tainted=False`
+                # yet is raw user input, and the per-tool marks are no help
+                # when `get_tool_messages` RAISED before stamping any (a
+                # validation-error result echoes the user's own tool text)
+                # (GHSA-r36p-29mr-2w88).
                 tainted=isinstance(msg, ChatDocument)
                 and (
-                    msg.metadata.tainted
+                    msg.metadata.is_user_origin()
                     or any(getattr(t, "_tainted", False) for t in msg.tool_messages)
                 ),
             ),
@@ -1412,22 +1418,10 @@ class Agent(ABC):
             if t.default_value("request") in self.llm_tools_usable
             or not getattr(t, "_tainted", False)
         ]
-        if not isinstance(msg, ChatDocument):
-            return tools
-        if msg.metadata.tainted:
-            # Untrusted (USER-derived) content mechanically laundered into
-            # structured tools -- e.g. DonePassTool/AgentDoneTool re-emitting
-            # tools parsed from a USER message. Veto handle-only tools even when
-            # tools_from_agent is set and the sender was relabeled to USER. (#1035)
-            return [
-                t for t in tools if t.default_value("request") in self.llm_tools_usable
-            ]
-        if msg.metadata.sender != Entity.USER:
-            return tools
-        if msg.metadata.tools_from_agent:
-            # Tools were produced by an agent's LLM/handler (possibly relayed
-            # across a multi-agent handoff), not raw user input -- safe to
-            # dispatch handle-only tools.
+        # The document-level reading lives in ``ChatDocMetaData.is_user_origin``
+        # so that this filter and the content re-emitters that must not launder
+        # content past it cannot drift apart (GHSA-r36p-29mr-2w88).
+        if not isinstance(msg, ChatDocument) or not msg.metadata.is_user_origin():
             return tools
         return [t for t in tools if t.default_value("request") in self.llm_tools_usable]
 
@@ -1477,11 +1471,14 @@ class Agent(ABC):
             List[ToolMessage]: list of ToolMessage objects
         """
         tools = self._get_tool_messages_inner(msg, all_tools)
-        if isinstance(msg, ChatDocument) and msg.metadata.tainted and tools:
+        if isinstance(msg, ChatDocument) and msg.metadata.is_user_origin() and tools:
             # Taint rides the tool objects themselves (#1035): a tool parsed
-            # out of (or attached to) a tainted doc keeps the mark wherever
+            # out of (or attached to) a user-origin doc keeps the mark wherever
             # it is later re-emitted or repackaged, so laundering it into a
-            # fresh "trusted-looking" ChatDocument cannot wash it clean.
+            # fresh "trusted-looking" ChatDocument cannot wash it clean. The
+            # mark is set from the full user-origin reading, not the taint flag
+            # alone: an application-constructed USER ChatDocument has
+            # `tainted=False` yet is raw user input (GHSA-r36p-29mr-2w88).
             # Copy-on-stamp: tools ATTACHED to the doc may be shared/reusable
             # objects, so mark deep copies, and swap the copies into the
             # doc's caches (doc-scoped state) so repeated calls agree.
@@ -2181,11 +2178,16 @@ class Agent(ABC):
 
         is_agent_author = author_entity == Entity.AGENT
 
-        # Taint of the source doc rides mechanical derivations (#1035): a
-        # handler result (str or arbitrary obj) derived from a tainted msg
-        # yields a tainted doc. ToolMessage results instead carry their own
-        # per-tool ``_tainted`` mark, checked in ``response_template``.
-        src_tainted = chat_doc is not None and chat_doc.metadata.tainted
+        # User-origin-ness of the source doc rides mechanical derivations
+        # (#1035): a handler result (str or arbitrary obj) derived from a
+        # user-origin msg yields a tainted doc, so a handler that echoes the
+        # user's own text cannot surface it as trusted AGENT content carrying
+        # handle-only tool JSON. Read the full user-origin predicate, not the
+        # taint flag alone: an application-constructed USER ChatDocument has
+        # `tainted=False` yet is raw user input (GHSA-r36p-29mr-2w88).
+        # ToolMessage results instead carry their own per-tool ``_tainted``
+        # mark, checked in ``response_template``.
+        src_tainted = chat_doc is not None and chat_doc.metadata.is_user_origin()
         if isinstance(msg, str):
             # USER-author strings (e.g. Task.run user input) are tainted by
             # response_template (#1035).

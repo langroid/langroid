@@ -126,12 +126,13 @@ class RewindTool(ToolMessage):
 
         # create ChatDocument with new content, to be returned as result of this tool.
         # `self.content` is attacker-influenceable, and this re-emits it as an
-        # LLM-labelled message; carry the source message's taint so laundered
-        # USER content stays vetoed by _filter_user_origin_tools
-        # (GHSA-4fpx-72j9-gwg3, #1035).
+        # LLM-labelled message; carry the source message's user-origin reading
+        # so laundered USER content stays vetoed by _filter_user_origin_tools
+        # (GHSA-4fpx-72j9-gwg3, GHSA-r36p-29mr-2w88, #1035).
         result_doc = agent.create_llm_response(
             self.content,
-            tainted=chat_doc is not None and chat_doc.metadata.tainted,
+            tainted=self._tainted
+            or (chat_doc is not None and chat_doc.metadata.is_user_origin()),
         )
         result_doc.metadata.parent_id = "" if parent is None else parent.id()
         result_doc.metadata.agent_id = agent.id

@@ -69,7 +69,13 @@ class AddRecipientTool(ToolMessage):
             "[red]RecipientTool: "
             f"Added recipient {self.intended_recipient} to message."
         )
-        tainted = chat_doc is not None and chat_doc.metadata.tainted
+        # `self._tainted` too: the tool object itself may have been parsed out
+        # of user-origin content upstream and now ride an untainted document
+        # (GHSA-r36p-29mr-2w88). The reading is monotone -- it only ever ADDS
+        # the mark -- so honoring both signals cannot clear one.
+        tainted = self._tainted or (
+            chat_doc is not None and chat_doc.metadata.is_user_origin()
+        )
         # Read and clear the stash in one step, so content and taint cannot be
         # separated by an interleaved call.
         saved_content, saved_tainted = self.__class__._saved
@@ -94,8 +100,9 @@ class AddRecipientTool(ToolMessage):
                 recipient=self.intended_recipient,
                 # we are constructing this so it looks as it msg is from LLM
                 sender=Entity.LLM,
-                # ...but do not let that relabel launder untrusted content past
-                # _filter_user_origin_tools (GHSA-2j3c-5vm9-xppx, #1035).
+                # ...but do not let that relabel launder user-origin content
+                # past _filter_user_origin_tools (GHSA-2j3c-5vm9-xppx,
+                # GHSA-r36p-29mr-2w88, #1035).
                 tainted=tainted,
             ),
         )
@@ -188,7 +195,8 @@ class RecipientTool(ToolMessage):
             # This avoids having to re-generate the entire message, saving time + cost.
             AddRecipientTool._saved = (
                 self.content,
-                chat_doc is not None and chat_doc.metadata.tainted,
+                self._tainted
+                or (chat_doc is not None and chat_doc.metadata.is_user_origin()),
             )
             agent.enable_message(AddRecipientTool)
             return ChatDocument(
@@ -214,10 +222,11 @@ class RecipientTool(ToolMessage):
                 # we are constructing this so it looks as if msg is from LLM
                 sender=Entity.LLM,
                 # ...but `self.content` is attacker-influenceable, so carry the
-                # source message's taint rather than letting the LLM relabel
-                # launder it past _filter_user_origin_tools
-                # (GHSA-2j3c-5vm9-xppx, #1035).
-                tainted=chat_doc is not None and chat_doc.metadata.tainted,
+                # source message's user-origin reading rather than letting the
+                # LLM relabel launder it past _filter_user_origin_tools
+                # (GHSA-2j3c-5vm9-xppx, GHSA-r36p-29mr-2w88, #1035).
+                tainted=self._tainted
+                or (chat_doc is not None and chat_doc.metadata.is_user_origin()),
             ),
         )
 
@@ -259,8 +268,11 @@ class RecipientTool(ToolMessage):
         # Carry the taint too: this path is reached for any LLM-labelled message,
         # including one another tool re-emitted from untrusted USER content (e.g.
         # RewindTool), so dropping the mark here would launder it via
-        # AddRecipientTool (GHSA-2j3c-5vm9-xppx, #1035).
-        AddRecipientTool._saved = (content, msg.metadata.tainted)
+        # AddRecipientTool (GHSA-2j3c-5vm9-xppx, #1035). The sender is LLM on
+        # this path, so `is_user_origin()` reduces to the taint mark; it is
+        # written this way so every stash site reads the one predicate
+        # (GHSA-r36p-29mr-2w88).
+        AddRecipientTool._saved = (content, msg.metadata.is_user_origin())
         agent.enable_message(AddRecipientTool)
         print("[red]RecipientTool: Recipient not specified, asking LLM to clarify.")
         return ChatDocument(

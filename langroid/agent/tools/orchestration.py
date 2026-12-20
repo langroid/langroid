@@ -177,6 +177,13 @@ class PassTool(ToolMessage):
             doc = doc.parent
         assert doc is not None, "PassTool: parent of chat_doc must not be None"
         new_doc = ChatDocument.deepcopy(doc)
+        # Relabeling the sender to AGENT erases the USER sender signal, which
+        # `is_user_origin()` reads, so carry that reading forward as taint --
+        # otherwise the relabel launders user-origin content (and the tools
+        # parsed from it) past _filter_user_origin_tools for the agent this is
+        # passed to. ForwardTool and DonePassTool route through here, so this
+        # covers them too (GHSA-r36p-29mr-2w88, #1035).
+        new_doc.metadata.tainted = doc.metadata.is_user_origin()
         new_doc.metadata.sender = Entity.AGENT
         return new_doc
 
@@ -204,9 +211,12 @@ class DonePassTool(PassTool):
         tools = agent.get_tool_messages(new_doc)
         # ...then return an AgentDoneTool with content, tools from this ChatDocument
         done_tool = AgentDoneTool(content=new_doc.content, tools=tools)
-        # Carry taint: if the passed message is USER-derived, these tools were
-        # parsed out of untrusted content -- keep them vetoed downstream (#1035).
-        done_tool._tainted = new_doc.metadata.tainted
+        # Carry taint: if the passed message is user-origin, these tools were
+        # parsed out of untrusted content -- keep them vetoed downstream
+        # (#1035). `PassTool.response` folded the sender signal into the taint
+        # mark before relabeling the sender to AGENT, so reading the mark here
+        # is the full user-origin reading (GHSA-r36p-29mr-2w88).
+        done_tool._tainted = new_doc.metadata.is_user_origin()
         return done_tool  # type: ignore
 
     @classmethod
@@ -263,8 +273,18 @@ class SendTool(ToolMessage):
     content: str = ""
 
     def response(self, agent: ChatAgent) -> ChatDocument:
-        # tainted=self._tainted: if this tool was parsed out of untrusted
-        # USER-derived content, its re-emitted content stays marked (#1035).
+        # tainted=self._tainted: `self.content` is attacker-influenceable and
+        # this re-emits it under an AGENT label, so it must not launder
+        # user-origin content past _filter_user_origin_tools. The mark is
+        # stamped in `Agent.get_tool_messages` for a tool parsed out of ANY
+        # user-origin document -- including an application-constructed USER
+        # ChatDocument, whose `tainted` defaults to False
+        # (GHSA-r36p-29mr-2w88, #1035).
+        #
+        # Deliberately NOT given a `chat_doc` parameter: declaring one makes
+        # the generated handler wrapper require it
+        # (`Agent._analyze_handler_params`), which raises TypeError when a tool
+        # parsed from a bare string is dispatched with no carrying document.
         return agent.create_agent_response(
             self.content,
             recipient=self.to,
@@ -311,8 +331,10 @@ class AgentSendTool(ToolMessage):
     _allow_llm_use: bool = False
 
     def response(self, agent: ChatAgent) -> ChatDocument:
-        # tainted=self._tainted covers the content echo; tainted tools in
-        # self.tools are picked up by response_template's tool check (#1035).
+        # Same reading as SendTool for the content echo, and the same reason for
+        # taking no `chat_doc` (GHSA-r36p-29mr-2w88); tainted tools in
+        # self.tools are additionally picked up by response_template's tool
+        # check (#1035).
         return agent.create_agent_response(
             self.content,
             tool_messages=self.tools,

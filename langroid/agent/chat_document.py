@@ -102,6 +102,44 @@ class ChatDocMetaData(DocMetaData):
             self.tools_from_agent = True
         return self
 
+    def is_user_origin(self) -> bool:
+        """Do this message's content and tools derive from raw user input?
+
+        This is THE definition of "raw user input" for the handle-only tool
+        gate (``enable_message(T, use=False, handle=True)``,
+        GHSA-gjgq-w2m6-wr5q). It is read by
+        :meth:`Agent._filter_user_origin_tools`, by ``TaskTool._user_origin``,
+        and by every tool handler that re-emits attacker-influenceable
+        ``content`` under an LLM/AGENT label (``RecipientTool``,
+        ``AddRecipientTool``, ``SendTool``, ``AgentSendTool``,
+        ``RewindTool``). Keeping ONE definition is the point: while the
+        re-emitters read only ``tainted`` and the filter also read the sender,
+        user-origin content could be laundered into an untainted
+        LLM/AGENT-labelled document and then dispatched to a handle-only
+        handler with no LLM involved (GHSA-r36p-29mr-2w88).
+
+        Two signals:
+
+        - ``tainted``: external user input, or a mechanical derivation of it
+          (``ChatDocument.from_str`` / ``to_ChatDocument`` set this for
+          ``Entity.USER``; it propagates through deepcopies and tool
+          repackaging -- see issue #1035).
+        - ``sender == USER and not tools_from_agent``: ``tainted`` defaults to
+          ``False``, so an application that builds its own USER
+          ``ChatDocument`` instead of going through those constructors would
+          otherwise look LLM-origin (that construction is documented in
+          ``docs/notes/file-input.md``). The ``tools_from_agent`` exemption
+          keeps legitimate agent-to-agent handoffs -- where a Task relabels the
+          relayed sender to USER -- on the LLM-origin path.
+
+        Residual, by design: taint cannot flow through an LLM generation, so an
+        LLM prompt-injected into emitting tool JSON in its *content* stays out
+        of scope (the LLM-trust boundary; see SECURITY.md).
+        """
+        return bool(
+            self.tainted or (self.sender == Entity.USER and not self.tools_from_agent)
+        )
+
     @property
     def parent(self) -> Optional["ChatDocument"]:
         return ChatDocument.from_id(self.parent_id)

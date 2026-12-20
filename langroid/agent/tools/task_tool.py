@@ -15,7 +15,6 @@ from langroid.agent.chat_agent import ChatAgent, ChatAgentConfig
 from langroid.agent.task import Task
 from langroid.agent.tool_message import ToolMessage
 from langroid.agent.tools.orchestration import DoneTool
-from langroid.mytypes import Entity
 
 
 class TaskTool(ToolMessage):
@@ -144,13 +143,11 @@ class TaskTool(ToolMessage):
             return True
         if chat_doc is None:
             return True
-        return bool(
-            chat_doc.metadata.tainted
-            or (
-                chat_doc.metadata.sender == Entity.USER
-                and not chat_doc.metadata.tools_from_agent
-            )
-        )
+        # The two document signals live in ``ChatDocMetaData.is_user_origin``,
+        # shared with ``Agent._filter_user_origin_tools`` and the content
+        # re-emitters so the readings cannot drift apart
+        # (GHSA-r36p-29mr-2w88).
+        return chat_doc.metadata.is_user_origin()
 
     def _sub_agent_tools(
         self, agent: ChatAgent, user_origin: bool
