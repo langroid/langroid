@@ -17,6 +17,7 @@ No API key and no network are needed: these tests use no LLM at all.
 
 import asyncio
 from collections import OrderedDict
+from typing import List, Optional
 
 import pytest
 
@@ -52,7 +53,9 @@ def _agent() -> ChatAgent:
     return agent
 
 
-def _llm_doc(content: str, oai_tool_calls=None) -> ChatDocument:
+def _llm_doc(
+    content: str, oai_tool_calls: Optional[List[OpenAIToolCall]] = None
+) -> ChatDocument:
     return ChatDocument(
         content=content,
         oai_tool_calls=oai_tool_calls,

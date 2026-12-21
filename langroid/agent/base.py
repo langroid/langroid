@@ -1876,7 +1876,7 @@ class Agent(ABC):
         oai_call_ids = {
             tc.id
             for tc in (
-                msg.oai_tool_calls or [] if isinstance(msg, ChatDocument) else []
+                (msg.oai_tool_calls or []) if isinstance(msg, ChatDocument) else []
             )
             if tc.id
         }
