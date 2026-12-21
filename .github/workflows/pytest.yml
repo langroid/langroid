@@ -110,6 +110,7 @@ jobs:
             tests/main/test_graph.py \
             tests/main/test_allow_multiple_tools_async.py \
             tests/main/test_multi_tool_call_validation_error.py \
+            tests/main/test_json_tool_id_field.py \
             tests/main/test_openai_stream_drain.py \
             tests/main/test_truncated_tool_call.py \
             "tests/main/test_task.py::test_task_empty_response" \

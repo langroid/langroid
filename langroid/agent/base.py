@@ -1834,17 +1834,53 @@ class Agent(ABC):
         return []
 
     def _handle_message_final(
-        self, tools: List[ToolMessage], results: List[str | ChatDocument | None]
+        self,
+        tools: List[ToolMessage],
+        results: List[str | ChatDocument | None],
+        msg: str | ChatDocument | None = None,
     ) -> None | str | OrderedDict[str, str] | ChatDocument:
         """
-        Convert results to final response
+        Convert results to final response.
+
+        Args:
+            tools (List[ToolMessage]): the tools that were handled.
+            results (List[str | ChatDocument | None]): their results, in order.
+            msg (str | ChatDocument | None): the message the tools were parsed
+                from. Used to tell a real OpenAI `tool_call_id` from a
+                Langroid-native JSON field that merely happens to be named
+                `id`; see the comment below.
         """
         # extract content from ChatDocument results so we have all str|None
         results = [r.content if isinstance(r, ChatDocument) else r for r in results]
 
         tool_names = [t.default_value("request") for t in tools]
 
-        has_ids = all([t.id != "" for t in tools])
+        # A tool's `id` is an OpenAI `tool_call_id` ONLY when it was stamped from
+        # the incoming message's `tool_calls` (see `_get_tool_list`, which sets
+        # `tool.id = tc.id`). A Langroid-native JSON tool can instead carry a
+        # field literally named `id` -- `{"request": "num_tool", "id": "aaa"}` --
+        # which pydantic parses into that same placeholder field. An id -> result
+        # map built from such ids answers no OpenAI tool-call at all, and
+        # `process_tool_results` -- which has no `tool_calls` to match them
+        # against -- then trips its "tool_calls cannot be None when id2result is
+        # not None!" assertion, crashing the agent on the DEFAULT config, on both
+        # the sync and async paths.
+        #
+        # So trust an id only when the incoming message really made that call.
+        # Testing `self.oai_tool_calls` (the calls PENDING ON THIS AGENT) instead,
+        # as `_tool_validation_error_result` does, is not sufficient here: results
+        # for calls issued by ANOTHER agent are pending nowhere locally, yet they
+        # must keep their id -> result map, both so `process_tool_results` can
+        # route them through its external-tool-id path and so the
+        # orchestration-string safeguard just below still applies to them.
+        oai_call_ids = {
+            tc.id
+            for tc in (
+                msg.oai_tool_calls or [] if isinstance(msg, ChatDocument) else []
+            )
+            if tc.id
+        }
+        has_ids = len(tools) > 0 and all(t.id in oai_call_ids for t in tools)
         if has_ids:
             id2result = OrderedDict(
                 (t.id, r)
@@ -1938,7 +1974,7 @@ class Agent(ABC):
             if len(results) == 1 and isinstance(results[0], (str, ChatDocument)):
                 return results[0]
 
-        return self._handle_message_final(tools, results)
+        return self._handle_message_final(tools, results, msg)
 
     def handle_message(
         self, msg: str | ChatDocument
@@ -2004,7 +2040,7 @@ class Agent(ABC):
             if len(results) == 1 and isinstance(results[0], (str, ChatDocument)):
                 return results[0]
 
-        return self._handle_message_final(tools, results)
+        return self._handle_message_final(tools, results, msg)
 
     @property
     def all_llm_tools_known(self) -> set[str]:
