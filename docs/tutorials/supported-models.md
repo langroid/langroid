@@ -61,7 +61,7 @@ and which environment variable to set for the API key.
 | Ollama        | `ollama/qwen2.5`                                         | `OLLAMA_API_KEY` (usually `ollama`) |
 | VLLM          | `vllm/mistral-7b-instruct`                               | `VLLM_API_KEY` |
 | LlamaCPP      | `llamacpp/localhost:8080`                                | `LLAMA_API_KEY` |
-| Generic Local | `local/localhost:8000/v1`                                | No specific env var required |
+| Generic Local | `local/localhost:8000/v1`                                | `LOCAL_API_KEY` if your server needs one (otherwise none) |
 | LiteLLM       | `litellm/anthropic/claude-3-7-sonnet`                    | Depends on provider |
 |               | `litellm/mistral-small`                                  | Depends on provider |
 | HF Template   | `local/localhost:8000/v1//mistral-instruct-v0.2`         | Depends on provider |

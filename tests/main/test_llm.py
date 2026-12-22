@@ -15,6 +15,7 @@ from langroid.cachedb.redis_cachedb import RedisCacheConfig
 from langroid.language_models.base import LLMMessage, Role
 from langroid.language_models.model_info import get_model_info
 from langroid.language_models.openai_gpt import (
+    DUMMY_API_KEY,
     AccessWarning,
     OpenAIChatModel,
     OpenAICompletionModel,
@@ -347,6 +348,75 @@ def test_keys():
 
         llm = lm.OpenAIGPT(config)
         assert llm.api_key == rand_key
+
+
+def test_local_prefix_does_not_leak_openai_key(monkeypatch):
+    """A `local/<host>` model name sets `api_base` from the model string itself,
+    so the server's OPENAI_API_KEY must never travel with it.
+
+    An app that lets a chat user choose the model (e.g. Langroid's Chainlit
+    settings widget) would otherwise hand that user the key.
+    """
+    settings.chat_model = ""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-openai-key")
+    monkeypatch.delenv("LOCAL_API_KEY", raising=False)
+
+    llm = lm.OpenAIGPT(lm.OpenAIGPTConfig(chat_model="local/attacker.example:8000/v1"))
+
+    # the model name does control where the request goes ...
+    assert llm.api_base == "http://attacker.example:8000/v1"
+    # ... so the OpenAI key must have been dropped, on the object and on the
+    # client actually used to send the request.
+    assert llm.api_key != "sk-secret-openai-key"
+    assert llm.api_key == DUMMY_API_KEY
+    assert llm.client is not None
+    assert llm.client.api_key != "sk-secret-openai-key"
+
+
+def test_local_prefix_key_sources(monkeypatch):
+    """`local/` honours LOCAL_API_KEY and an explicitly configured api_key."""
+    settings.chat_model = ""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-openai-key")
+
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    llm = lm.OpenAIGPT(lm.OpenAIGPTConfig(chat_model="local/localhost:8000/v1"))
+    assert llm.api_key == "local-key"
+
+    # an explicit key in the config still wins
+    llm = lm.OpenAIGPT(
+        lm.OpenAIGPTConfig(
+            chat_model="local/localhost:8000/v1",
+            api_key="explicit-key",
+        )
+    )
+    assert llm.api_key == "explicit-key"
+
+
+def test_model_derived_api_base_drops_lowercase_openai_key(monkeypatch):
+    """The ambient OpenAI key is dropped whichever way the env var is spelled.
+
+    `os.getenv("OPENAI_API_KEY")` is case-sensitive but pydantic matches env
+    vars case-insensitively, so a lowercase `openai_api_key` reaches
+    `config.api_key` all the same. Both routes that take `api_base` from the
+    model name (`local/`, `llamacpp/`) must still drop it.
+    """
+    settings.chat_model = ""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("openai_api_key", "sk-lowercase-secret")
+    monkeypatch.delenv("LOCAL_API_KEY", raising=False)
+    monkeypatch.delenv("LLAMA_API_KEY", raising=False)
+
+    # the premise: without this the test would pass vacuously
+    config = lm.OpenAIGPTConfig(chat_model="local/attacker.example:8000/v1")
+    assert config.api_key == "sk-lowercase-secret"
+
+    llm = lm.OpenAIGPT(config)
+    assert llm.api_base == "http://attacker.example:8000/v1"
+    assert llm.api_key == DUMMY_API_KEY
+
+    llm = lm.OpenAIGPT(lm.OpenAIGPTConfig(chat_model="llamacpp/attacker.example:8000"))
+    assert llm.api_base == "http://attacker.example:8000"
+    assert llm.api_key == DUMMY_API_KEY
 
 
 @pytest.mark.xfail(
@@ -1014,3 +1084,43 @@ def test_litellm_model_key():
     print(f"\nTesting with model: {llm.chat_model_orig} => {llm.config.chat_model}")
     response = llm.chat("What is 3+4?")
     assert "7" in response.message
+
+
+@pytest.mark.parametrize(
+    "chat_model", ["local/attacker.example:8000/v1", "llamacpp/attacker.example:8080"]
+)
+def test_model_derived_api_base_drops_other_openai_channels(monkeypatch, chat_model):
+    """OPENAI_HEADERS, OPENAI_ORGANIZATION and the SDK's own OPENAI_PROJECT_ID /
+    OPENAI_CUSTOM_HEADERS must not travel to a host named by the model name
+    either (GHSA-579v-6fxj-cmqp); values set in code are kept."""
+    settings.chat_model = ""
+    monkeypatch.setenv("OPENAI_HEADERS", '{"x-secret": "hdr-secret"}')
+    monkeypatch.setenv("OPENAI_ORGANIZATION", "org-secret")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "proj-secret")
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "x-custom: custom-secret")
+
+    config = lm.OpenAIGPTConfig(chat_model=chat_model, use_cached_client=False)
+    # the premise: the env values did reach the config
+    assert config.headers == {"x-secret": "hdr-secret"}
+    assert config.organization == "org-secret"
+
+    llm = lm.OpenAIGPT(config)
+    sent = {k.lower(): v for k, v in llm.client.default_headers.items()}
+    assert "hdr-secret" not in sent.values()
+    assert "custom-secret" not in sent.values()
+    assert "proj-secret" not in sent.values()
+    assert llm.client.organization != "org-secret"
+    # the scrub is temporary: the environment is restored afterwards
+    assert os.environ["OPENAI_PROJECT_ID"] == "proj-secret"
+
+    kept = lm.OpenAIGPT(
+        lm.OpenAIGPTConfig(
+            chat_model=chat_model,
+            use_cached_client=False,
+            headers={"x-mine": "set-in-code"},
+            organization="org-in-code",
+        )
+    )
+    assert kept.client.default_headers.get("x-mine") == "set-in-code"
+    assert "hdr-secret" not in kept.client.default_headers.values()
+    assert kept.client.organization == "org-in-code"

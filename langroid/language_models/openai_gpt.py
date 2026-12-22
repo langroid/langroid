@@ -985,6 +985,18 @@ class OpenAIGPT(LanguageModel):
         self.supports_strict_tools: bool = self.config.supports_strict_tools or False
 
         OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", DUMMY_API_KEY)
+        # Every spelling of the ambient OpenAI key. `os.getenv` above is
+        # case-sensitive, but pydantic matches env vars case-insensitively, so
+        # a lowercase `openai_api_key` populates `config.api_key` just as
+        # `OPENAI_API_KEY` does. A route whose api_base comes from the model
+        # name must recognise either spelling before it decides to drop the key.
+        ambient_openai_keys = {OPENAI_API_KEY} | {
+            v for k, v in os.environ.items() if k.upper() == "OPENAI_API_KEY"
+        }
+        # Set by the routes whose api_base comes from the model name (local/,
+        # llamacpp/): their requests may go to a host the user chose, so no
+        # ambient OpenAI credential may travel with them (GHSA-579v-6fxj-cmqp).
+        self._name_routed_base = False
         # read from self.config, not the `config` argument: a vertexai/ route
         # replaced self.config above, and the original still holds the
         # OPENAI_-prefixed key we must not use.
@@ -1013,6 +1025,20 @@ class OpenAIGPT(LanguageModel):
             self.api_base = self.config.chat_model.split("/", 1)[1]
             if not self.api_base.startswith("http"):
                 self.api_base = "http://" + self.api_base
+            # The model name decides where the request goes, so the OpenAI key
+            # must not travel with it: an app that lets a user pick the model
+            # (e.g. the Chainlit settings widget) would otherwise hand that
+            # user the server's OPENAI_API_KEY. Same treatment as the ollama/,
+            # vllm/ and llamacpp/ branches below -- and, like llamacpp/, the
+            # other route that takes api_base from the model name, matched
+            # against every spelling of the ambient key. ollama/ and vllm/
+            # still compare against the uppercase value alone, which is enough
+            # there: their api_base comes from the config or a fixed default,
+            # so no model name can redirect them.
+            if self.api_key in ambient_openai_keys:
+                self.api_key = os.environ.get("LOCAL_API_KEY", DUMMY_API_KEY)
+            self._name_routed_base = True
+            self._drop_ambient_openai_channels()
         elif self.config.chat_model.startswith("ollama/"):
             self.config.ollama = True
 
@@ -1036,8 +1062,12 @@ class OpenAIGPT(LanguageModel):
             self.api_base = self.config.chat_model.split("/", 1)[1]
             if not self.api_base.startswith("http"):
                 self.api_base = "http://" + self.api_base
-            if self.api_key == OPENAI_API_KEY:
+            # api_base comes from the model name here too, so recognise either
+            # spelling of the ambient OpenAI key -- see ambient_openai_keys.
+            if self.api_key in ambient_openai_keys:
                 self.api_key = os.environ.get("LLAMA_API_KEY", DUMMY_API_KEY)
+            self._name_routed_base = True
+            self._drop_ambient_openai_channels()
         else:
             self.api_base = self.config.api_base
             # If api_base is unset we use OpenAI's endpoint, which supports
@@ -1328,7 +1358,8 @@ class OpenAIGPT(LanguageModel):
             # for the duration of client construction -- see
             # _without_openai_sdk_env. A nullcontext elsewhere, so no
             # other route changes behaviour.
-            with _without_openai_sdk_env() if self.is_vertexai else nullcontext():
+            scrub_sdk_env = self.is_vertexai or self._name_routed_base
+            with _without_openai_sdk_env() if scrub_sdk_env else nullcontext():
                 if self.config.use_cached_client:
                     self.client = get_openai_client(
                         api_key=openai_api_key,
@@ -1338,7 +1369,7 @@ class OpenAIGPT(LanguageModel):
                         default_headers=self.config.headers,
                         http_client=http_client,
                         http_client_config=http_client_config_used,
-                        sdk_env_scrubbed=self.is_vertexai,
+                        sdk_env_scrubbed=scrub_sdk_env,
                     )
                     self.async_client = get_async_openai_client(
                         api_key=openai_api_key,
@@ -1348,7 +1379,7 @@ class OpenAIGPT(LanguageModel):
                         default_headers=self.config.headers,
                         http_client=async_http_client,
                         http_client_config=http_client_config_used,
-                        sdk_env_scrubbed=self.is_vertexai,
+                        sdk_env_scrubbed=scrub_sdk_env,
                     )
                 else:
                     # Create new clients without caching
@@ -1423,6 +1454,33 @@ class OpenAIGPT(LanguageModel):
             )
 
         self.config._validate_litellm()
+
+    def _drop_ambient_openai_channels(self) -> None:
+        """Clear `headers` and `organization` when they came from `OPENAI_*`.
+
+        On a route whose api_base comes from the model name, the server's
+        `OPENAI_HEADERS` and `OPENAI_ORGANIZATION` would otherwise be sent to
+        whatever host the model name names (GHSA-579v-6fxj-cmqp). Values set
+        in code are kept: only a value equal to the environment's is dropped.
+        """
+        for name, value in os.environ.items():
+            key = name.upper()
+            if key == "OPENAI_ORGANIZATION" and self.config.organization == value:
+                self.config.organization = ""
+            elif key == "OPENAI_HEADERS":
+                try:
+                    env_headers = json.loads(value)
+                except ValueError:
+                    continue
+                if not isinstance(env_headers, dict):
+                    continue
+                # pydantic-settings merges headers set in code with the env's,
+                # so drop each env-supplied entry rather than the whole dict.
+                self.config.headers = {
+                    k: v
+                    for k, v in self.config.headers.items()
+                    if not (k in env_headers and env_headers[k] == v)
+                }
 
     def _openai_api_call_params(self, kwargs: Dict[str, Any]) -> Dict[str, Any]:
         """
