@@ -49,6 +49,16 @@ SAFE = [
     "df.filter(items=df.columns.values)",
     "df.align((df + 1).iloc[:1])",
     "df.head((df['amount'] > 0).size)",
+    # The label-selecting forms of `filter` stay usable alongside the
+    # GHSA-r38g-q48g-gcwr restriction on its first positional argument.
+    "df.filter(['state', 'income'])",
+    "df.filter(('state', 'income'))",
+    "df.filter(df.columns)",
+    "df.filter(df.columns.values)",
+    "df.filter(like='inc', axis=1)",
+    # ...as do the two grouped reductions that take a method name.
+    "df.groupby('state')['income'].filter('any')",
+    "df.groupby('state')['income'].filter('all', True)",
 ]
 
 DEEP_EXPR = "df" + "[0]" * 26  # depth bomb (26 > MAX_DEPTH)
@@ -182,6 +192,39 @@ BLOCK_WITH_MSG = [
     ("df.sort_values('a', key=df.eval)", r"kwarg 'key' of 'sort_values' must be"),
     # The numeric limit must still be enforced through the new arg check.
     ("df.head(12345678901)", r"numeric constant exceeds limit"),
+    # GHSA-r38g-q48g-gcwr: on a grouped object, `filter` takes a method *name*
+    # that pandas resolves with getattr and then calls with the remaining
+    # arguments, so a string constant -- which is data, and so passes
+    # `_arg_ok` -- reaches any method at all, including ones far outside the
+    # allowlist.
+    (
+        "df.groupby('state')['income'].filter('to_csv', True, 'out.csv')",
+        r"first argument of 'filter'",
+    ),
+    (
+        "df.groupby('state')['income'].filter('to_pickle', True, 'out.pkl')",
+        r"first argument of 'filter'",
+    ),
+    # No arguments needed either: `to_xarray` imports an optional module.
+    (
+        "df.groupby('state')['income'].filter('to_xarray')",
+        r"first argument of 'filter'",
+    ),
+    # The same name passed as the keyword pandas reads it under.
+    ("df.filter(func='to_csv')", r"kwarg 'func' of 'filter' is blocked"),
+    (
+        "df.groupby('state')['income'].filter(func='to_csv', dropna=True)",
+        r"kwarg 'func' of 'filter' is blocked",
+    ),
+    # A single label, rather than a container of them: `Series.name` is a
+    # string and so could be read as a method name.
+    ("df.filter(df['income'].name)", r"first argument of 'filter'"),
+    # A method name is a string, so only the two grouped reductions pass.
+    ("df.groupby('state')['income'].filter('sum')", r"first argument of 'filter'"),
+    # `**mapping` hides the keyword names from both checks above, and a pandas
+    # Series is a mapping whose keys come from the data.
+    ("df.filter(**df.iloc[0])", r"'\*\*' keyword unpacking not allowed"),
+    ("df.head(**df.iloc[0])", r"'\*\*' keyword unpacking not allowed"),
 ]
 
 
@@ -260,6 +303,91 @@ def test_compute_from_docs_refuses_callable_argument():
 
     assert _REFUSED in result, result
     assert "GroupBy" not in result, result
+
+
+# ---------------------------------------------------------------------------
+# GHSA-r38g-q48g-gcwr -- arbitrary file write through `GroupBy.filter`.
+#
+# `filter` is allowlisted for `DataFrame.filter(items=[...])`. On a grouped
+# object the same name is a different method that takes a method *name*, which
+# pandas resolves with getattr and calls with the remaining arguments. A
+# string constant is data, so the GHSA-jccq-v27v-rhjv argument check passes it,
+# and `filter('to_csv', True, '<path>')` writes a file of the expression's
+# choosing on the default (full_eval=False) path. These tests assert the
+# refusal happens at the sink and, crucially, that no file appears.
+# ---------------------------------------------------------------------------
+
+
+def _groupby_filter_write_expr(path: str) -> str:
+    """The advisory's payload, writing `path` with content of its choosing."""
+    return (
+        'df.head(1).assign(z="pwned").groupby("z")["z"]'
+        f'.filter("to_csv", True, {path!r}, header=False, index=False)'
+    )
+
+
+def test_pandas_eval_refuses_groupby_filter_file_write(tmp_path):
+    """TableChatAgent.pandas_eval must refuse the grouped-`filter` write."""
+    from types import SimpleNamespace
+
+    from langroid.agent.special.table_chat_agent import (
+        PandasEvalTool,
+        TableChatAgent,
+        TableChatAgentConfig,
+    )
+
+    target = tmp_path / "pwned.csv"
+    agent = SimpleNamespace(
+        sent_expression=False,
+        df=_DF,
+        config=TableChatAgentConfig(data=_DF),
+    )
+    assert agent.config.full_eval is False, "test must exercise the default path"
+
+    result = TableChatAgent.pandas_eval(
+        agent, PandasEvalTool(expression=_groupby_filter_write_expr(str(target)))
+    )
+
+    assert "UnsafeCommandError" in result, result
+    assert "first argument of 'filter'" in result, result
+    assert not target.exists(), f"{target} was written despite the refusal"
+
+
+def test_compute_from_docs_refuses_groupby_filter_file_write(tmp_path):
+    """VectorStore.compute_from_docs must refuse it on the same path."""
+    from types import SimpleNamespace
+
+    from langroid.mytypes import DocMetaData, Document
+    from langroid.vector_store.base import VectorStore, VectorStoreConfig
+
+    target = tmp_path / "pwned.csv"
+    store = SimpleNamespace(config=VectorStoreConfig())
+    assert store.config.full_eval is False, "test must exercise the default path"
+    docs = [Document(content="x", metadata=DocMetaData(source="test"))]
+
+    result = VectorStore.compute_from_docs(
+        store, docs, _groupby_filter_write_expr(str(target))
+    )
+
+    assert "first argument of 'filter'" in result, result
+    assert not target.exists(), f"{target} was written despite the refusal"
+
+
+def test_groupby_filter_write_expression_would_otherwise_write(tmp_path):
+    """Counter-check: the payload does write the file when it is evaluated.
+
+    Without this, the two tests above would also pass against a `filter` that
+    pandas never treats as a method name -- that is, they would prove nothing
+    about the defect. Here the validator is bypassed deliberately (as
+    `full_eval=True` does) to show the expression itself is live.
+    """
+    target = tmp_path / "written.csv"
+    expr = _groupby_filter_write_expr(str(target))
+
+    eval(compile(expr, "<test>", "eval"), safe_eval_globals({"df": _DF}), {})
+
+    assert target.exists(), "payload did not write its file; the test is vacuous"
+    assert target.read_text().strip() == "pwned"
 
 
 # ---------------------------------------------------------------------------

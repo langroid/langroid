@@ -381,6 +381,81 @@ def _arg_ok(node: ast.AST) -> bool:
     return isinstance(node, ast.Name)
 
 
+# ``GroupBy.filter`` resolves a method *name* itself, so the two reductions
+# below are the only string arguments ``filter`` may receive. See
+# :func:`_filter_arg_ok`. Both are allowlisted methods in their own right and
+# take no path-like argument.
+_GROUPBY_FILTER_REDUCTIONS = {"all", "any"}
+
+# Data attributes that evaluate to a pandas or numpy *container* -- of labels
+# (``columns``, ``index``, ``axes``), of values (``values``, ``T``) or of
+# dtypes (``dtypes``) -- rather than to a single label. What they have in
+# common, and the reason this set exists, is that none of them can be a string
+# for pandas to read as a method name. Subset of :data:`SAFE_DF_DATA_ATTRS`;
+# see :func:`_filter_arg_ok` for why ``name`` is not among them.
+_LABEL_CONTAINER_ATTRS = {"T", "axes", "columns", "dtypes", "index", "values"}
+
+
+def _filter_arg_ok(node: ast.AST) -> bool:
+    """Return True if *node* is an acceptable first argument of ``filter``.
+
+    ``filter`` is allowlisted for ``DataFrame.filter(items=[...])``, which
+    selects labels. On a *grouped* object the same name is a different method:
+    ``GroupBy.filter(func, dropna, *args, **kwargs)`` accepts a method name and
+    pandas resolves it itself -- ``pandas/core/groupby/generic.py`` builds
+    ``lambda x: getattr(x, func)(*args, **kwargs)``. So
+    ``df.groupby('z')['z'].filter('to_csv', True, '<path>')`` calls a method
+    that is *not* on the allowlist, with arguments of its choice, and writes a
+    file of its choosing (GHSA-r38g-q48g-gcwr). :func:`_arg_ok` cannot catch
+    it: a string constant is data, which is exactly what that check asks for.
+
+    The validator does not know the type of the receiver, so the shape of the
+    argument is what distinguishes the two methods. A sequence of labels, or a
+    pandas data attribute holding them (``df.columns``, ``df.index``), can only
+    be the ``items`` of ``DataFrame.filter``; a method name can only be a
+    string. The two reductions in :data:`_GROUPBY_FILTER_REDUCTIONS` stay
+    permitted as the one string form that is a genuine grouped filter.
+
+    Refusing everything else costs exactly two positional forms that passed
+    before: ``filter(<allowlisted call>)``, e.g. ``filter(df.head(2))``; and a
+    slice or index of a label container, ``filter(df.columns[:2])``. The
+    ``items=`` spelling of both still works -- ``items=df.head(2)``,
+    ``items=df.columns[:2]`` -- and so do ``like=``, positional label
+    sequences, ``df.columns`` / ``df.columns.values`` / ``df.index``, and the
+    two reductions. (``filter(df.columns.tolist())`` is refused here too, but
+    was refused before this change as well and under its own message, since
+    ``tolist`` is not an allowlisted method; ``items=df.columns.tolist()`` is
+    refused for the same reason, before and after.)
+
+    Only the FIRST positional argument is restricted, because that is the one
+    pandas reads as ``func``. Of the rest, index 1 is ``GroupBy.filter``'s own
+    ``dropna`` and the remainder are forwarded to the resolved method, which
+    here can only be ``all``/``any``; those are harmless, and :func:`_arg_ok`
+    still checks every argument's shape.
+
+    Args:
+        node: The AST node of the first positional argument of ``filter``.
+
+    Returns:
+        True if the node cannot be read by pandas as a method name.
+    """
+    if isinstance(node, ast.Constant):
+        return node.value in _GROUPBY_FILTER_REDUCTIONS
+    if isinstance(node, (ast.Tuple, ast.List)):
+        # A sequence of labels: ``df.filter(['a', 'b'])``. Elements are
+        # checked by `_arg_ok` as usual.
+        return True
+    if isinstance(node, ast.Attribute):
+        # ``df.columns`` / ``df.index`` / ``df.columns.values``: a container of
+        # labels, which pandas cannot read as a method name. `_arg_ok` has
+        # already confirmed it is a data attribute off a pandas object.
+        # ``name`` is excluded although it is such an attribute: it evaluates
+        # to a single *string* (a column label, or an index label that may come
+        # from the data), which is the one shape this check exists to refuse.
+        return node.attr in _LABEL_CONTAINER_ATTRS
+    return False
+
+
 class CommandValidator(ast.NodeVisitor):
     """AST walker that enforces the security policy."""
 
@@ -477,7 +552,15 @@ class CommandValidator(ast.NodeVisitor):
             raise UnsafeCommandError(f"method '{method}' not permitted")
 
         # Blocked kwargs are rejected by name regardless of their value.
+        # ``**mapping`` has no name here (``kw.arg`` is None) and so hides every
+        # keyword it carries from this check and from the ``filter`` rule
+        # below. A pandas Series is a mapping, so ``f(**df.iloc[0])`` would
+        # otherwise pass `_arg_ok` as data while supplying keywords taken from
+        # the data (GHSA-r38g-q48g-gcwr). No legitimate expression the agent
+        # generates needs it.
         for kw in node.keywords:
+            if kw.arg is None:
+                raise UnsafeCommandError("'**' keyword unpacking not allowed")
             if kw.arg in BLOCKED_KW:
                 raise UnsafeCommandError(f"kwarg '{kw.arg}' is blocked")
 
@@ -501,6 +584,22 @@ class CommandValidator(ast.NodeVisitor):
             if not _arg_ok(arg):
                 raise UnsafeCommandError(
                     f"argument of '{method}' must be a literal " "or safe df expression"
+                )
+
+        # ``filter`` names two different methods depending on the receiver, and
+        # the grouped one takes a method *name* that pandas resolves itself
+        # (GHSA-r38g-q48g-gcwr). Checked last, so that the rules above report
+        # their own, more specific error first.
+        if method == "filter":
+            if any(kw.arg == "func" for kw in node.keywords):
+                raise UnsafeCommandError(
+                    "kwarg 'func' of 'filter' is blocked: it names a method "
+                    "for pandas to call"
+                )
+            if node.args and not _filter_arg_ok(node.args[0]):
+                raise UnsafeCommandError(
+                    "first argument of 'filter' must be a sequence of labels, "
+                    "a label attribute such as df.columns, or 'any'/'all'"
                 )
 
     # Names
