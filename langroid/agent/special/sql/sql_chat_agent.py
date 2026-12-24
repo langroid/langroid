@@ -283,6 +283,17 @@ def _dangerous_table_references(stmt: Any) -> Iterator[str]:
         yield name
 
 
+# Opening delimiter of a MySQL/MariaDB version comment. MySQL and MariaDB may
+# execute the contents of `/*!... */` (and MariaDB also `/*M!... */`) rather
+# than ignoring them, depending on the version number it carries.
+# Checked on every dialect: the sequence carries no
+# meaning of its own anywhere else, so refusing it unconditionally costs only
+# the odd query that mentions it inside some other comment, and removes any
+# dependence on correctly detecting that the engine behind the agent is
+# MySQL-compatible.
+_VERSION_COMMENT_RE: "re.Pattern[str]" = re.compile(r"/\*M?!", re.IGNORECASE)
+
+
 def _is_dangerous_function_name(name: str) -> bool:
     """True if `name` (case-folded, unquoted) is a dangerous SQL function."""
     if name in _DANGEROUS_FUNCTION_NAMES:
@@ -307,6 +318,31 @@ def _called_function_names(stmt: Any) -> Iterator[str]:
         name = name.rsplit(".", 1)[-1].strip().lower()
         if name:
             yield name
+
+
+def _version_comment_offsets(query: str, dialect: Optional[str]) -> List[int]:
+    """Offsets of MySQL/MariaDB version-comment openers in `query`.
+
+    MySQL and MariaDB do not treat ``/*!... */`` (or MariaDB's ``/*M!... */``)
+    as a comment: they may execute what is inside it, depending on the version
+    number it carries. sqlglot treats it as a comment either way, so its
+    contents never reach the statement-type allowlist while the engine may
+    still run them (GHSA-f38q-gq7q-5wcj). Every opener in the raw text is
+    reported, including one inside quoted text: telling data from a delimiter
+    would need a second reader of the query that agrees with the engine on
+    every quoting and comment rule, and sqlglot does not (it reads ``--'`` as
+    a line comment where MySQL, without the trailing space, does not). The
+    cost of over-rejecting is one refusal message the LLM can act on.
+
+    Args:
+        query: The raw query text.
+        dialect: Unused; kept so callers need not change.
+
+    Returns:
+        The offset of each version-comment opener. Empty for a query the
+        caller may go on to classify.
+    """
+    return [m.start() for m in _VERSION_COMMENT_RE.finditer(query)]
 
 
 def _creates_table(into: Any) -> bool:
@@ -824,8 +860,30 @@ class SQLChatAgent(ChatAgent):
                 )
 
         allowed = {t.strip().upper() for t in self.config.allowed_statement_types}
+        dialect = self._sqlglot_dialect()
+
+        # MySQL and MariaDB execute the contents of a `/*!... */` version
+        # comment; sqlglot parses it as a comment, so nothing inside one ever
+        # reaches the statement-type check below while the engine still runs it
+        # (GHSA-f38q-gq7q-5wcj). Refuse the query outright rather than try to
+        # classify text that only one side of the pair can see.
+        offsets = _version_comment_offsets(query, dialect)
+        if offsets:
+            logger.warning(
+                f"SQLChatAgent rejected query with a version comment at "
+                f"{offsets}: {query!r}"
+            )
+            return (
+                "Query REJECTED for safety: it contains a MySQL/MariaDB "
+                "version comment (`/*!...*/` or `/*M!...*/`), whose contents "
+                "the database executes but the statement-type check cannot "
+                "inspect. Rewrite the query without it, or ask the operator "
+                "to set `allow_dangerous_operations=True` on the SQLChatAgent "
+                "config."
+            )
+
         try:
-            statements = sqlglot.parse(query, read=self._sqlglot_dialect())
+            statements = sqlglot.parse(query, read=dialect)
         except Exception as e:
             logger.warning(f"sqlglot failed to parse query {query!r}: {e}")
             return (
@@ -833,6 +891,37 @@ class SQLChatAgent(ChatAgent):
                 f"is a {sorted(allowed)} statement ({e}). Rewrite the query "
                 f"more simply, or ask the operator to set "
                 f"`allow_dangerous_operations=True` on the SQLChatAgent config."
+            )
+
+        # A statement sqlglot could not turn into an expression is reported as
+        # `None`, and skipping those once let the whole query through
+        # unclassified: `/*!50000 DELETE FROM t */` parses to `[None]` because
+        # sqlglot reads a MySQL version comment as a comment, while MySQL
+        # executes it (GHSA-f38q-gq7q-5wcj). Fail closed instead -- an
+        # unparsed fragment cannot be shown to be an allowed statement type.
+        # This also refuses a benign empty statement such as a leading `;`,
+        # which produces the same leading `None` a hidden write does: both
+        # `;SELECT 1` and `/*!50000 DELETE FROM t */;SELECT 1` parse to a
+        # `None` followed by the trailing Select, with what sits between them
+        # depending on the sqlglot version. So a `None` is no evidence either
+        # way about what the engine will run. The rejection names the cause so
+        # the LLM can reissue the query.
+        parsed: List[Any] = [stmt for stmt in statements if stmt is not None]
+        if not parsed or len(parsed) != len(statements):
+            logger.warning(
+                f"SQLChatAgent rejected query with an unparseable statement "
+                f"(allowed: {sorted(allowed)}): {query!r}"
+            )
+            return (
+                f"Query REJECTED for safety: part of it holds no SQL statement "
+                f"that could be parsed, so it cannot be verified to be a "
+                f"{sorted(allowed)} statement. A query wrapped entirely in a "
+                f"comment, or one with an empty statement such as a stray "
+                f"semicolon, is rejected for this reason. Reissue it as a "
+                f"single plain statement, not wrapped in a comment and with "
+                f"no empty statement, or ask the operator to set "
+                f"`allow_dangerous_operations=True` on the SQLChatAgent "
+                f"config."
             )
 
         kind_map = {
@@ -847,9 +936,7 @@ class SQLChatAgent(ChatAgent):
             sqlglot_exp.TruncateTable: "TRUNCATE",
             sqlglot_exp.Command: "COMMAND",
         }
-        for stmt in statements:
-            if stmt is None:
-                continue
+        for stmt in parsed:
             kind = next(
                 (v for k, v in kind_map.items() if isinstance(stmt, k)),
                 type(stmt).__name__.upper(),

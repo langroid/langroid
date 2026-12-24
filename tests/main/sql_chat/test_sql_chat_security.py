@@ -23,6 +23,7 @@ from langroid.agent.special.sql.sql_chat_agent import (
     SQLChatAgent,
     SQLChatAgentConfig,
     _nested_write_kinds,
+    _version_comment_offsets,
 )
 from langroid.agent.special.sql.utils.tools import RunQueryTool
 
@@ -636,3 +637,221 @@ def _kinds(query: str, dialect: str) -> set:
 )
 def test_nested_write_kinds_across_dialects(dialect, query, expected):
     assert _kinds(query, dialect) == expected
+
+
+# ---------------------------------------------------------------------------
+# GHSA-f38q-gq7q-5wcj: MySQL/MariaDB version comments.
+#
+# MySQL and MariaDB may execute the contents of `/*!... */`, and MariaDB also
+# those of its own `/*M!... */`, instead of ignoring them -- it turns on the
+# version number carried in the comment -- while sqlglot reads
+# both as comments. (`/*M!` is MariaDB-only syntax, and it is refused on every
+# dialect anyway: a MySQL-compatible server may well be MariaDB, and the agent
+# does not ask. On a real `mariadb+...` engine `_sqlglot_dialect()` passes
+# `mariadb` through unmapped, sqlglot has no such dialect and raises, and the
+# checks here fail closed -- which predates this fix and refuses every query
+# on such an engine.) A query
+# wrapped entirely in one parsed to `[None]`, which the validator skipped, so
+# a write ran under the SELECT-only default; a query with one appended parsed
+# as an ordinary Select with the payload stashed in the node's comments.
+#
+# The agent fixture is SQLite-backed, so these assert what the validator
+# decides (the only thing that stands between the LLM and the engine), and are
+# repeated with the sqlglot dialect forced to `mysql` to match the report.
+# ---------------------------------------------------------------------------
+
+_VERSION_COMMENT_QUERIES = [
+    # The advisory's proof of concept: the whole statement inside a version
+    # comment. sqlglot parses this to `[None]`.
+    "/*!50000 DELETE FROM items WHERE id = 1 */",
+    "/*!50000 DROP TABLE items */",
+    "/*!50000 INSERT INTO items (id, name) VALUES (2, 'b') */",
+    # MariaDB's variant, and the no-version form.
+    "/*M!50000 DELETE FROM items */",
+    "/*! DELETE FROM items */",
+    # Appended to a statement that parses cleanly: the top node is a plain
+    # Select, so the statement-type check sees nothing wrong.
+    "SELECT 1 /*!50000 , 2 */",
+    "SELECT /*!50000 1 */ 2",
+    "SELECT * FROM items /*!50000 WHERE 1=0 */",
+    "SELECT name FROM items WHERE id = 1 /*!40000 OR 1=1 */",
+    "SELECT 1 /*M!50000 , 2 */",
+    # Terminated, with an ordinary statement stacked after it.
+    "/*!50000 DELETE FROM items */;SELECT 1",
+]
+
+
+@pytest.mark.parametrize("query", _VERSION_COMMENT_QUERIES)
+def test_ghsa_f38q_version_comment_blocked(session, query):
+    agent = _make_agent(session)
+    rejection = agent._validate_query(query)
+    assert rejection is not None, f"version comment accepted: {query!r}"
+    assert "REJECTED" in rejection
+    # Name the guard, not just the outcome: a generic "was rejected" would
+    # keep passing if some other check started catching these first, and the
+    # version-comment guard could then rot unnoticed.
+    assert "version comment" in rejection
+
+
+@pytest.mark.parametrize("query", _VERSION_COMMENT_QUERIES)
+def test_ghsa_f38q_version_comment_blocked_on_mysql(session, query, monkeypatch):
+    """Same queries under the dialect the advisory was reported against."""
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: "mysql")
+    assert agent._sqlglot_dialect() == "mysql"
+    rejection = agent._validate_query(query)
+    assert rejection is not None, f"version comment accepted: {query!r}"
+    assert "REJECTED" in rejection
+    assert "version comment" in rejection
+
+
+def test_ghsa_f38q_outfile_in_a_version_comment_hits_the_pattern_guard(session):
+    """`INTO OUTFILE` is refused earlier, by the raw-text pattern.
+
+    Asserted so the claim stays checked rather than assumed: this query
+    exercises none of the version-comment code, and would be refused even if
+    that code were removed.
+    """
+    agent = _make_agent(session)
+    rejection = agent._validate_query("SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */")
+    assert rejection is not None
+    assert "matches a pattern" in rejection
+
+
+def test_ghsa_f38q_poc_not_executed_via_run_query(session):
+    """The advisory's reproducer, through the tool path, leaves the row alone."""
+    from sqlalchemy import text
+
+    agent = _make_agent(session)
+    result = agent.run_query(
+        RunQueryTool(query="/*!50000 DELETE FROM items WHERE id = 1 */")
+    )
+    assert "REJECTED" in result
+    assert "version comment" in result
+    assert session.execute(text("SELECT COUNT(*) FROM items")).scalar() == 1
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # Nothing to execute at all: previously returned "allowed".
+        "/* just a note */",
+        "-- just a note",
+        "",
+        "   ",
+        # An empty statement produces the same leading `None` a hidden write
+        # does: `;SELECT 1` and `/*!50000 DELETE FROM items */;SELECT 1` both
+        # parse to a `None` followed by the trailing Select (what sits between
+        # them varies by sqlglot version), so a `None` is no evidence either
+        # way about what the engine will run. Refusing both is deliberate --
+        # failing closed here is half the fix -- and `SELECT 1;;`, which puts
+        # the `None` last, is the same class.
+        ";SELECT 1",
+        "SELECT 1;;",
+    ],
+)
+def test_ghsa_f38q_unparseable_query_rejected(session, query):
+    agent = _make_agent(session)
+    rejection = agent._validate_query(query)
+    assert rejection is not None, f"unparseable query accepted: {query!r}"
+    assert "REJECTED" in rejection
+    # Every query here must reach THIS guard; the wording is how that is
+    # checked. `/*!50000 DELETE FROM items */;SELECT 1` puts a `None` in the
+    # same leading position but is refused earlier, by the version-comment
+    # guard, so it is asserted in `_VERSION_COMMENT_QUERIES` instead of here.
+    # `SELECT 1; /* just a note */` is in neither list: the shape it parses to
+    # is version-dependent (sqlglot 23 gives a lone Select, 30 adds a
+    # `Semicolon` the statement-type check refuses), and it is not this fix's
+    # surface either way.
+    assert "holds no SQL statement" in rejection
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # `/*!` inside quoted text is data, not a delimiter. Masking the
+        # tokenizer's quoted spans is what keeps these allowed.
+        # Ordinary comments stay allowed.
+        "SELECT name FROM items /* by id */",
+        "SELECT name FROM items -- by id",
+        "/* leading note */ SELECT name FROM items",
+        "SELECT name FROM items # trailing note",
+        # `#!` and `--!` open a line comment, never a version comment: only
+        # `/*` does. (MySQL itself needs whitespace after `--`, so the spaced
+        # form is the one a MySQL client would accept; sqlglot takes both and
+        # neither may be read as executable.)
+        "SELECT name FROM items #! by id",
+        "SELECT name FROM items -- ! by id",
+        "SELECT name FROM items --! by id",
+        # Trailing semicolons must not read as an empty extra statement.
+        "SELECT name FROM items;",
+        "SELECT 1; SELECT 2;",
+    ],
+)
+def test_ghsa_f38q_legitimate_queries_still_allowed(session, query, monkeypatch):
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: "mysql")
+    assert agent._validate_query(query) is None, f"wrongly rejected: {query!r}"
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        # Offsets of each executable version-comment opener.
+        ("SELECT 1 /*!50000 , 2 */", [9]),
+        ("SELECT 1 /*M!50000 , 2 */", [9]),
+        ("SELECT 1 /*! , 2 */", [9]),
+        ("SELECT /*!50000 1 */ 2", [7]),
+        ("/*!50000 DELETE FROM items */", [0]),
+        # Several in one query.
+        ("SELECT /*!1 */ 1 /*!2 */", [7, 17]),
+        # Nothing executable.
+        ("SELECT 1 /* plain */", []),
+        ("SELECT 1", []),
+        # Inside quoted text too: telling data from a delimiter would need a
+        # reader that agrees with MySQL on every quoting rule, and sqlglot
+        # does not (`--'`), so every opener is reported.
+        ("SELECT '/*!50000 DELETE FROM items */' AS s", [8]),
+        ("SELECT `/*!50000 x` FROM items", [8]),
+        # A line comment is not executable, even though its body also starts
+        # with `!` -- only the `/*` delimiter makes one. A quoted `/*!` next
+        # to such a comment must not be read as that comment's delimiter.
+        ("SELECT 1 #! note", []),
+        ("SELECT 1 --! note", []),
+        ("SELECT '/*! note */' AS s #! note", [8]),
+        # ...but a real one alongside quoted text is still reported.
+        ("SELECT '/*!' AS a /*!50000 , 2 */", [8, 18]),
+    ],
+)
+def test_version_comment_offsets_helper(query, expected):
+    assert _version_comment_offsets(query, "mysql") == expected
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("SELECT 1 # see /*! */", [15]),
+        ("SELECT 1 -- see /*! */", [16]),
+        # ...or inside another block comment, or an optimizer hint.
+        ("SELECT 1 /* see /*! */", [16]),
+        ("SELECT /*+ QB_NAME(`/*!`) */ 1", [20]),
+    ],
+)
+def test_version_comment_offsets_flags_opener_in_an_inert_position(query, expected):
+    """Known, accepted over-rejection: only quoted spans are excluded.
+
+    An opener a server would not act on -- inside a line comment, inside
+    another block comment, or inside an optimizer hint -- is still reported.
+    Pinned here so it reads as a decision rather than a bug: excluding these
+    would need a second, hand-written reader of the query's comment and hint
+    extents, which is the divergence this defect class comes from.
+    """
+    assert _version_comment_offsets(query, "mysql") == expected
+
+
+def test_version_comment_hidden_by_dash_dash_quote_is_refused() -> None:
+    """sqlglot reads ``--'`` as a line comment; MySQL (no space after ``--``)
+    does not, so the opener sqlglot sees as quoted text is live to MySQL.
+    Every opener in the raw text must therefore be refused."""
+    query = "SELECT 1 --'\n' /*!50000 ;DELETE FROM items */ -- '"
+    assert _version_comment_offsets(query, "mysql")
