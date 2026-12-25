@@ -22,6 +22,7 @@ from sqlglot import expressions as sqlglot_exp
 from langroid.agent.special.sql.sql_chat_agent import (
     SQLChatAgent,
     SQLChatAgentConfig,
+    _bare_dash_comment_offsets,
     _nested_write_kinds,
     _version_comment_offsets,
 )
@@ -777,12 +778,12 @@ def test_ghsa_f38q_unparseable_query_rejected(session, query):
         "/* leading note */ SELECT name FROM items",
         "SELECT name FROM items # trailing note",
         # `#!` and `--!` open a line comment, never a version comment: only
-        # `/*` does. (MySQL itself needs whitespace after `--`, so the spaced
-        # form is the one a MySQL client would accept; sqlglot takes both and
-        # neither may be read as executable.)
+        # `/*` does. Only the spaced `-- !` form is listed here: MySQL needs
+        # whitespace after `--` before it reads a comment at all, so the
+        # unspaced `--!` is refused by the separate check below --
+        # `test_bare_dash_comment_offsets_helper` covers it.
         "SELECT name FROM items #! by id",
         "SELECT name FROM items -- ! by id",
-        "SELECT name FROM items --! by id",
         # Trailing semicolons must not read as an empty extra statement.
         "SELECT name FROM items;",
         "SELECT 1; SELECT 2;",
@@ -855,3 +856,99 @@ def test_version_comment_hidden_by_dash_dash_quote_is_refused() -> None:
     Every opener in the raw text must therefore be refused."""
     query = "SELECT 1 --'\n' /*!50000 ;DELETE FROM items */ -- '"
     assert _version_comment_offsets(query, "mysql")
+
+
+# ---------------------------------------------------------------------------
+# A `--` with nothing white after it: MySQL and MariaDB require whitespace or a
+# control character after the second dash before `--` starts a comment, while
+# sqlglot starts one regardless. So text sqlglot reads as comment content is
+# live SQL to the server, and a whole statement can hide from the
+# statement-type allowlist.
+# ---------------------------------------------------------------------------
+
+# sqlglot reads this as one Select aliased `; DELETE FROM items -- `; MySQL
+# reads `1 - -'\n'`, a statement separator, then the DELETE.
+_DASH_HIDDEN_DELETE = "SELECT 1 --'\n'; DELETE FROM items -- '"
+
+
+def test_dash_dash_hidden_statement_is_invisible_to_the_parser():
+    """The premise: without the raw-text check the allowlist sees one SELECT.
+
+    Pinned separately from the fix so the hole itself is on record: if a later
+    sqlglot reads `--\'` the way MySQL does, this test fails and the raw-text
+    rejection can be reconsidered.
+    """
+    statements = sqlglot.parse(_DASH_HIDDEN_DELETE, read="mysql")
+    assert len(statements) == 1
+    assert isinstance(statements[0], sqlglot_exp.Select)
+    assert _nested_write_kinds(statements[0], _KIND_MAP) == set()
+
+
+@pytest.mark.parametrize("dialect", ["mysql", "mariadb"])
+def test_bare_dash_comment_offsets_flags_mysql_compatible_dialects(dialect):
+    assert _bare_dash_comment_offsets(_DASH_HIDDEN_DELETE, dialect) == [9]
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "tsql", "sqlite", None])
+def test_bare_dash_comment_offsets_ignores_other_dialects(dialect):
+    """Elsewhere `--` really is a comment, so sqlglot and the engine agree."""
+    assert _bare_dash_comment_offsets(_DASH_HIDDEN_DELETE, dialect) == []
+
+
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        # Followed by whitespace or a control character: a real comment, which
+        # MySQL and sqlglot read the same way.
+        ("SELECT 1 -- note", []),
+        ("SELECT 1 --\tnote", []),
+        ("SELECT 1 --\nSELECT 2", []),
+        ("SELECT 1 --", [9]),
+        # The reported form, and the same trick with a space inside the string.
+        ("SELECT 1 --'x'", [9]),
+        ("SELECT 1 --' '", [9]),
+        # Arithmetic without a space is over-rejected, knowingly.
+        ("SELECT a--1 FROM t", [8]),
+        ("SELECT a - -1 FROM t", []),
+        # Every occurrence is reported, including inside quoted text.
+        ("SELECT '--x' AS s, b--c FROM t", [8, 20]),
+        # The form an earlier advisory's tests listed as an ordinary comment:
+        # `--!` is not a version comment, and not a MySQL comment either.
+        ("SELECT name FROM items --! by id", [23]),
+    ],
+)
+def test_bare_dash_comment_offsets_helper(query, expected):
+    assert _bare_dash_comment_offsets(query, "mysql") == expected
+
+
+@pytest.mark.parametrize("dialect", ["mysql", "mariadb"])
+def test_dash_dash_hidden_statement_is_rejected(session, dialect, monkeypatch):
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: dialect)
+    assert agent._sqlglot_dialect() == dialect
+    rejection = agent._validate_query(_DASH_HIDDEN_DELETE)
+    assert rejection is not None
+    assert "not followed by whitespace" in rejection
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT id, name FROM items",
+        "SELECT id FROM items -- a real comment",
+        "SELECT id FROM items\n-- trailing note",
+        "SELECT a - -1 AS n FROM items",
+    ],
+)
+def test_dash_dash_check_leaves_legitimate_queries_alone(session, query, monkeypatch):
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: "mysql")
+    assert agent._validate_query(query) is None
+
+
+def test_dash_dash_check_is_skipped_for_dangerous_operations(session, monkeypatch):
+    """`allow_dangerous_operations=True` means the operator supplies the
+    sandbox, so `_validate_query` returns before any of these checks."""
+    agent = _make_agent(session, allow_dangerous_operations=True)
+    monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: "mysql")
+    assert agent._validate_query(_DASH_HIDDEN_DELETE) is None
