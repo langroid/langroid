@@ -488,10 +488,12 @@ def _aggfunc_ok(node: ast.AST) -> bool:
     *string* there is a method NAME that pandas resolves itself and calls with
     no arguments. The name is never checked against
     :data:`WHITELISTED_DF_METHODS`, so ``aggfunc='expanding'`` calls
-    ``GroupBy.expanding()`` and ``aggfunc='rolling'`` /
-    ``'resample'`` / ``'ewm'`` likewise reach their methods -- every one of
-    them a member of :data:`POTENTIALLY_DANGEROUS_DF_METHODS`, i.e. removed
-    from the allowlist on purpose. :func:`_arg_ok` cannot catch this: a string
+    ``GroupBy.expanding()`` and ``aggfunc='rolling'`` likewise enters its
+    method -- both members of :data:`POTENTIALLY_DANGEROUS_DF_METHODS`, i.e.
+    removed from the allowlist on purpose. The same spelling also reaches
+    dunder and private attributes (``'__reduce__'``, ``'_value_counts'``),
+    which :meth:`CommandValidator.visit_Attribute` refuses when they are
+    written as attributes. :func:`_arg_ok` cannot catch this: a string
     constant is data, which is exactly what that check asks for. This is the
     same name-dispatch defect that ``GroupBy.filter`` had; see
     :func:`_filter_arg_ok`.
