@@ -456,6 +456,76 @@ def _filter_arg_ok(node: ast.AST) -> bool:
     return False
 
 
+# The reductions a string ``aggfunc`` may name. See :func:`_aggfunc_ok`. All
+# are reductions that return a scalar per group and take no path-like
+# argument; all but ``size`` are allowlisted methods in their own right, and
+# ``size`` is a count (:data:`SAFE_DF_DATA_ATTRS` holds it as a DataFrame data
+# attribute, while on a grouped object it is the group-count method).
+_AGGFUNC_REDUCTIONS = {
+    "count",
+    "first",
+    "last",
+    "max",
+    "mean",
+    "median",
+    "min",
+    "nunique",
+    "size",
+    "std",
+    "sum",
+    "var",
+}
+
+# Position of ``aggfunc`` in ``DataFrame.pivot_table(values, index, columns,
+# aggfunc, ...)``, for the positional spelling of the same argument.
+_PIVOT_TABLE_AGGFUNC_POS = 3
+
+
+def _aggfunc_ok(node: ast.AST) -> bool:
+    """Return True if *node* is an acceptable ``aggfunc`` of ``pivot_table``.
+
+    ``DataFrame.pivot_table`` forwards ``aggfunc`` to ``GroupBy.agg``, and a
+    *string* there is a method NAME that pandas resolves itself and calls with
+    no arguments. The name is never checked against
+    :data:`WHITELISTED_DF_METHODS`, so ``aggfunc='expanding'`` calls
+    ``GroupBy.expanding()`` and ``aggfunc='rolling'`` likewise enters its
+    method -- both members of :data:`POTENTIALLY_DANGEROUS_DF_METHODS`, i.e.
+    removed from the allowlist on purpose. The same spelling also reaches
+    dunder and private attributes (``'__reduce__'``, ``'_value_counts'``),
+    which :meth:`CommandValidator.visit_Attribute` refuses when they are
+    written as attributes. :func:`_arg_ok` cannot catch this: a string
+    constant is data, which is exactly what that check asks for. This is the
+    same name-dispatch defect that ``GroupBy.filter`` had; see
+    :func:`_filter_arg_ok`.
+
+    Since the argument's only legitimate string forms are the aggregations,
+    the fix is an allowlist of reductions rather than a check on shape: a
+    constant must name one of :data:`_AGGFUNC_REDUCTIONS`, and a list or tuple
+    (``aggfunc=['sum', 'mean']``, which pandas resolves element-wise) must
+    hold only those. Every other node is refused, because anything that is not
+    a literal reduction name is either something pandas cannot use as an
+    aggregation anyway, or a string whose value this check cannot see -- a
+    data-derived one such as ``df['income'].name`` included.
+
+    A callable ``aggfunc`` is unaffected by this function: a reference such as
+    ``aggfunc=df.eval`` is already refused by :func:`_arg_ok`, which runs
+    first and reports its own message, and a bare name such as ``aggfunc=len``
+    by :meth:`CommandValidator.visit_Name`.
+
+    Args:
+        node: The AST node of the ``aggfunc`` argument, by keyword or in
+            position :data:`_PIVOT_TABLE_AGGFUNC_POS`.
+
+    Returns:
+        True if the node can only name an allowlisted reduction.
+    """
+    if isinstance(node, ast.Constant):
+        return node.value in _AGGFUNC_REDUCTIONS
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return all(_aggfunc_ok(elt) for elt in node.elts)
+    return False
+
+
 class CommandValidator(ast.NodeVisitor):
     """AST walker that enforces the security policy."""
 
@@ -600,6 +670,20 @@ class CommandValidator(ast.NodeVisitor):
                 raise UnsafeCommandError(
                     "first argument of 'filter' must be a sequence of labels, "
                     "a label attribute such as df.columns, or 'any'/'all'"
+                )
+
+        # ``pivot_table``'s ``aggfunc`` is a method *name* that pandas resolves
+        # itself, bypassing the method allowlist. See :func:`_aggfunc_ok`.
+        # Checked last, for the same reason as ``filter`` above.
+        if method == "pivot_table":
+            aggfuncs = [kw.value for kw in node.keywords if kw.arg == "aggfunc"]
+            if len(node.args) > _PIVOT_TABLE_AGGFUNC_POS:
+                aggfuncs.append(node.args[_PIVOT_TABLE_AGGFUNC_POS])
+            if not all(_aggfunc_ok(a) for a in aggfuncs):
+                raise UnsafeCommandError(
+                    "aggfunc of 'pivot_table' must be one of the reductions "
+                    + ", ".join(sorted(_AGGFUNC_REDUCTIONS))
+                    + ", or a list of them"
                 )
 
     # Names
