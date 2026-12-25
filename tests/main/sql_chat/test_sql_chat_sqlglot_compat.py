@@ -1,0 +1,247 @@
+"""
+Tests for SQLChatAgent's sqlglot compatibility surface.
+
+Two things are pinned here, neither of which the other sql_chat tests can
+see, since those run against whatever sqlglot happens to be installed and
+against a SQLite engine:
+
+- the declared `sqlglot` lower bound in `pyproject.toml` is high enough that
+  every `sqlglot_exp.<Name>` the validator references actually exists
+  (`Alter` replaced `AlterTable` in sqlglot 25.11.0, so the old `>=23.0.0`
+  floor permitted a sqlglot in which `_validate_query` raises
+  AttributeError the first time it is called); and
+- a MariaDB engine's SQLAlchemy dialect name is translated to a dialect
+  sqlglot knows, since sqlglot has no `mariadb` dialect.
+
+No LLM or network access is needed.
+"""
+
+import re
+from pathlib import Path
+from typing import Any, Iterator, List, Tuple
+
+import pytest
+
+from langroid.exceptions import LangroidImportError
+
+try:
+    from sqlalchemy import Column, Integer, String, create_engine
+    from sqlalchemy.engine import Engine
+    from sqlalchemy.ext.declarative import declarative_base
+    from sqlalchemy.orm import Session, sessionmaker
+except ImportError as e:
+    raise LangroidImportError(extra="sql", error=str(e))
+
+import sqlglot
+from sqlglot import expressions as sqlglot_exp
+
+from langroid.agent.special.sql import sql_chat_agent as sql_chat_agent_module
+from langroid.agent.special.sql.sql_chat_agent import SQLChatAgent, SQLChatAgentConfig
+
+Base = declarative_base()
+
+# The empirically determined floor: `sqlglot.expressions.Alter` (referenced by
+# `_validate_query`) does not exist before 25.11.0, where it replaced
+# `AlterTable`. Lowering the declared bound below this ships a package that can
+# resolve a sqlglot in which `_validate_query` raises AttributeError on its
+# first call, which `run_query` does not catch, so every query raises out of
+# the tool handler.
+MIN_SQLGLOT: Tuple[int, int, int] = (25, 11, 0)
+
+REPO_ROOT: Path = Path(__file__).resolve().parents[3]
+
+
+class Item(Base):
+    __tablename__ = "items"
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False)
+
+
+@pytest.fixture
+def session() -> Iterator[Session]:
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine)
+    s = session_factory()
+    s.add(Item(id=1, name="a"))
+    s.commit()
+    yield s
+    s.close()
+
+
+def _make_agent(session: Session, **cfg_kwargs: Any) -> SQLChatAgent:
+    cfg = SQLChatAgentConfig(
+        database_session=session,
+        llm=None,
+        use_helper=False,
+        **cfg_kwargs,
+    )
+    return SQLChatAgent(cfg)
+
+
+def _version_tuple(version: str) -> Tuple[int, ...]:
+    """Parse a plain numeric version string into a comparable tuple.
+
+    Args:
+        version: A dotted numeric version, e.g. ``"25.11.0"``.
+
+    Returns:
+        The numeric components as a tuple of ints.
+    """
+    return tuple(int(part) for part in version.split("."))
+
+
+def _declared_sqlglot_floors() -> List[str]:
+    """Read every declared `sqlglot` lower bound from pyproject.toml.
+
+    Returns:
+        The version strings of each `sqlglot>=X` requirement, in file order.
+    """
+    pyproject = REPO_ROOT / "pyproject.toml"
+    assert pyproject.is_file(), f"pyproject.toml not found at {pyproject}"
+    text = pyproject.read_text()
+    return re.findall(r'"sqlglot>=([0-9][0-9.]*)"', text)
+
+
+# ---------------------------------------------------------------------------
+# The declared sqlglot floor
+# ---------------------------------------------------------------------------
+
+
+def test_every_declared_sqlglot_floor_is_high_enough() -> None:
+    """All five `sqlglot>=` pins must sit at or above the empirical floor."""
+    floors = _declared_sqlglot_floors()
+    # The regex finding nothing would make every assertion below vacuous, so
+    # assert the read itself worked before asserting what it found.
+    assert floors, "no 'sqlglot>=' requirement found in pyproject.toml"
+    assert len(floors) == 5, f"expected 5 sqlglot pins, found {len(floors)}"
+    assert len(set(floors)) == 1, f"inconsistent sqlglot floors: {set(floors)}"
+    for floor in floors:
+        assert _version_tuple(floor) >= MIN_SQLGLOT, (
+            f"declared sqlglot floor {floor} is below {MIN_SQLGLOT}, where "
+            f"`sqlglot.expressions.Alter` first exists"
+        )
+
+
+def test_installed_sqlglot_satisfies_the_declared_floor() -> None:
+    """The sqlglot actually installed must satisfy what pyproject declares."""
+    floors = _declared_sqlglot_floors()
+    assert floors, "no 'sqlglot>=' requirement found in pyproject.toml"
+    installed = _version_tuple(sqlglot.__version__.split("+")[0])
+    for floor in floors:
+        assert installed >= _version_tuple(floor), (
+            f"installed sqlglot {sqlglot.__version__} is below the declared "
+            f"floor {floor}"
+        )
+
+
+def test_every_referenced_sqlglot_expression_exists() -> None:
+    """Every `sqlglot_exp.<Name>` the module uses must exist in sqlglot.
+
+    The names are harvested from the source rather than hard-coded, so a
+    newly referenced expression is covered without touching this test.
+    """
+    source = Path(sql_chat_agent_module.__file__).read_text()
+    names = sorted(set(re.findall(r"sqlglot_exp\.([A-Za-z_][A-Za-z0-9_]*)", source)))
+    # Guard against a silently empty harvest (a rename of the import alias
+    # would otherwise turn this into a test of nothing).
+    assert len(names) >= 10, f"suspiciously few sqlglot_exp references: {names}"
+    assert "Alter" in names, "expected Alter among the referenced expressions"
+    missing = [name for name in names if not hasattr(sqlglot_exp, name)]
+    assert missing == [], (
+        f"sqlglot {sqlglot.__version__} lacks {missing}; raise the sqlglot "
+        f"floor in pyproject.toml"
+    )
+
+
+# ---------------------------------------------------------------------------
+# MariaDB dialect mapping
+# ---------------------------------------------------------------------------
+
+
+def _mariadb_engine() -> Engine:
+    """Build a real (unconnected) SQLAlchemy engine for MariaDB."""
+    engine = create_engine("mariadb+pymysql://u:p@localhost/db")
+    assert engine.dialect.name == "mariadb", engine.dialect.name
+    return engine
+
+
+def test_sqlglot_has_no_mariadb_dialect() -> None:
+    """Why the mapping is needed: sqlglot knows `mysql`, not `mariadb`."""
+    assert sqlglot.parse("SELECT 1", read="mysql")
+    with pytest.raises(ValueError, match="Unknown dialect 'mariadb'"):
+        sqlglot.parse("SELECT 1", read="mariadb")
+
+
+def test_sqlglot_dialect_maps_mariadb_to_mysql(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "engine", _mariadb_engine())
+    assert agent._sqlglot_dialect() == "mysql"
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("mariadb+pymysql://u:p@localhost/db", "mysql"),
+        ("mysql+pymysql://u:p@localhost/db", "mysql"),
+        ("sqlite:///:memory:", "sqlite"),
+    ],
+)
+def test_sqlglot_dialect_mapping(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    expected: str,
+) -> None:
+    """The MariaDB entry must not disturb the other dialect names."""
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "engine", create_engine(url))
+    assert agent._sqlglot_dialect() == expected
+
+
+def test_validator_accepts_a_select_on_a_mariadb_engine(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plain SELECT must pass the validator on a MariaDB engine.
+
+    Without the mapping, `sqlglot.parse(..., read="mariadb")` raises and the
+    validator refuses every query on such an engine as unparseable.
+    """
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "engine", _mariadb_engine())
+    assert agent._validate_query("SELECT * FROM items") is None
+
+
+def test_validator_still_blocks_a_write_on_a_mariadb_engine(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mapping must not weaken the statement-type allowlist.
+
+    The rejection must name the statement type: a bare "was rejected" would
+    also pass on an unmapped `mariadb`, where every query is refused as
+    unparseable, and so would say nothing about the allowlist.
+    """
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "engine", _mariadb_engine())
+    rejection = agent._validate_query("DELETE FROM items WHERE id = 1")
+    assert rejection is not None
+    assert "REJECTED" in rejection
+    assert "statement type 'DELETE'" in rejection
+
+
+def test_validator_still_blocks_version_comments_on_a_mariadb_engine(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GHSA-f38q-gq7q-5wcj's guard still fires on a MariaDB engine.
+
+    The guard runs before `sqlglot.parse`, so this held under the unmapped
+    `mariadb` name too; it is asserted here so that making MariaDB queries
+    parse at all cannot quietly route around it.
+    """
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "engine", _mariadb_engine())
+    rejection = agent._validate_query("/*M!50000 DELETE FROM items */")
+    assert rejection is not None
+    assert "version comment" in rejection
