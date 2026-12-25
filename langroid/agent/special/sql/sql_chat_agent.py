@@ -299,8 +299,12 @@ _VERSION_COMMENT_RE: "re.Pattern[str]" = re.compile(r"/\*M?!", re.IGNORECASE)
 # MySQL-compatible engine `--'` is two minus signs and a string opener, and
 # everything sqlglot hides inside that "comment" is live SQL.
 # `[\x00-\x20]` is space plus every control character, which is what MySQL's
-# "whitespace or control character" means. A `--` at the very end of the text
-# matches too: nothing follows it, so it is not a comment there either.
+# "whitespace or control character" means (`sql/sql_lex.cc`: the lexer peeks at
+# the byte after the second dash and tests `my_isspace || my_iscntrl`). A `--`
+# at the very end of the text is reported as well. MySQL does read THAT as a
+# comment -- its statement buffer is NUL-terminated and NUL is a control
+# character -- so refusing it is an over-rejection, but a free one: nothing can
+# hide after it.
 _BARE_DASH_COMMENT_RE: "re.Pattern[str]" = re.compile(r"--(?![\x00-\x20])")
 
 # Dialects whose servers apply the rule above.
@@ -375,8 +379,18 @@ def _bare_dash_comment_offsets(query: str, dialect: Optional[str]) -> List[int]:
     one inside quoted text: telling data from a delimiter would need a second
     reader of the query that agrees with the engine on every quoting rule, and
     that divergence is what this defect class is made of. The cost is
-    over-rejecting the rare arithmetic that writes ``a--1`` with no space,
-    which the LLM can reissue as ``a - -1``.
+    over-rejecting the rare arithmetic that writes ``a--1`` with no space, and
+    a ``--`` that really is data (``LIKE '%--%'``); the refusal message names a
+    rewrite for each.
+
+    This closes the ``--`` divergence only. At least one more of the same shape
+    is still open, and needs a non-default ``sql_mode``: under
+    ``NO_BACKSLASH_ESCAPES`` sqlglot still honours ``\\'`` as an escape, so
+    ``SELECT 'a\\'; DELETE FROM items; -- '`` parses as one ``Select`` whose
+    string literal swallows the write, while the server ends the string at
+    ``'a\\'`` and runs the ``DELETE`` -- and the trailing ``-- `` is a legal
+    comment, so nothing here fires. The same holds for ``"`` under
+    ``ANSI_QUOTES``.
 
     Args:
         query: The raw query text.
@@ -945,9 +959,10 @@ class SQLChatAgent(ChatAgent):
                 "followed by whitespace, which MySQL/MariaDB do not read as a "
                 "comment while the statement-type check does, so text the "
                 "database would run cannot be inspected. Put a space after "
-                "`--` to start a comment, write subtraction as `a - -1`, or "
-                "ask the operator to set `allow_dangerous_operations=True` on "
-                "the SQLChatAgent config."
+                "`--` to start a comment, write subtraction as `a - -1`, build "
+                "a literal two dashes with `CONCAT('-','-')`, or ask the "
+                "operator to set `allow_dangerous_operations=True` on the "
+                "SQLChatAgent config."
             )
 
         try:
