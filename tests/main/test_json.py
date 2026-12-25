@@ -271,3 +271,24 @@ def test_parse_function_args_doubled_brace():
     content, args_dict = OpenAIGPT._parse_function_args(DOUBLED_BRACE_ARGS)
     assert content == ""
     assert args_dict == {"query": "weather in Paris"}
+
+
+def test_tool_call_from_dict_doubled_brace():
+    """The `tool_calls` path matters more than the legacy `function_call` one.
+
+    `OpenAIToolCall.from_dict` reaches `parse_imperfect_json` through
+    `LLMFunctionCall.from_dict`, and its caller in `openai_gpt.py` also catches
+    only (ValueError, SyntaxError) -- so before this fix one doubled-brace tool
+    call killed the parse of the WHOLE response, not just its own arguments.
+    """
+    from langroid.language_models.base import OpenAIToolCall
+
+    tool_call = OpenAIToolCall.from_dict(
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "search", "arguments": DOUBLED_BRACE_ARGS},
+        }
+    )
+    assert tool_call.function is not None
+    assert tool_call.function.arguments == {"query": "weather in Paris"}
