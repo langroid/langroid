@@ -9,7 +9,8 @@ against a SQLite engine:
   every `sqlglot_exp.<Name>` the validator references actually exists
   (`Alter` replaced `AlterTable` in sqlglot 25.11.0, so the old `>=23.0.0`
   floor permitted a sqlglot in which `_validate_query` raises
-  AttributeError the first time it is called); and
+  AttributeError the first time it is called -- the declared floor is higher
+  still, 25.21.0, for the reason set out at `MIN_SQLGLOT` below); and
 - a MariaDB engine's SQLAlchemy dialect name is translated to a dialect
   sqlglot knows, since sqlglot has no `mariadb` dialect.
 
@@ -40,13 +41,27 @@ from langroid.agent.special.sql.sql_chat_agent import SQLChatAgent, SQLChatAgent
 
 Base = declarative_base()
 
-# The empirically determined floor: `sqlglot.expressions.Alter` (referenced by
-# `_validate_query`) does not exist before 25.11.0, where it replaced
-# `AlterTable`. Lowering the declared bound below this ships a package that can
-# resolve a sqlglot in which `_validate_query` raises AttributeError on its
-# first call, which `run_query` does not catch, so every query raises out of
-# the tool handler.
-MIN_SQLGLOT: Tuple[int, int, int] = (25, 11, 0)
+# The empirically determined floor, measured two ways, because the two answers
+# differ:
+#
+# - 25.11.0 is where `_validate_query` stops CRASHING. `sqlglot_exp.Alter`
+#   (which it references) does not exist before then, where it replaced
+#   `AlterTable`, so the old `>=23.0.0` bound could resolve a sqlglot in which
+#   the first call raises AttributeError -- which `run_query` does not catch,
+#   so every query raises out of the tool handler.
+# - 25.21.0 is where it WORKS. From 25.11.0 to 25.20.0 sqlglot cannot parse
+#   `MERGE ... RETURNING` inside a CTE, so
+#   `test_nested_write_kinds_across_dialects` is red across that whole range
+#   and such a query is over-rejected. That is not a hole -- `sqlglot.parse` is
+#   wrapped and a ParseError fails closed -- but declaring as the minimum a
+#   version at which the security suite is red, and which CI never installs,
+#   would be declaring something untrue.
+#
+# The floor is therefore the second number. Maintained by hand: both tests
+# below check name existence against the INSTALLED sqlglot, so neither can
+# catch this constant being wrong. Closing that needs a CI job that installs
+# the floor version.
+MIN_SQLGLOT: Tuple[int, int, int] = (25, 21, 0)
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[3]
 
@@ -82,13 +97,22 @@ def _make_agent(session: Session, **cfg_kwargs: Any) -> SQLChatAgent:
 def _version_tuple(version: str) -> Tuple[int, ...]:
     """Parse a plain numeric version string into a comparable tuple.
 
+    Only the leading numeric components are kept, so a pre-release or dev
+    segment (sqlglot does publish ``...dev0`` releases) truncates the tuple
+    instead of raising.
+
     Args:
-        version: A dotted numeric version, e.g. ``"25.11.0"``.
+        version: A dotted version, e.g. ``"25.21.0"`` or ``"26.0.0.dev0"``.
 
     Returns:
-        The numeric components as a tuple of ints.
+        The leading numeric components as a tuple of ints.
     """
-    return tuple(int(part) for part in version.split("."))
+    parts: List[int] = []
+    for part in version.split("."):
+        if not part.isdigit():
+            break
+        parts.append(int(part))
+    return tuple(parts)
 
 
 def _declared_sqlglot_floors() -> List[str]:
