@@ -293,6 +293,23 @@ def _dangerous_table_references(stmt: Any) -> Iterator[str]:
 # MySQL-compatible.
 _VERSION_COMMENT_RE: "re.Pattern[str]" = re.compile(r"/\*M?!", re.IGNORECASE)
 
+# A `--` that MySQL and MariaDB do NOT read as a comment: those servers require
+# whitespace or a control character after the second dash, while sqlglot (and
+# every other dialect) starts a line comment at `--` whatever follows. So on a
+# MySQL-compatible engine `--'` is two minus signs and a string opener, and
+# everything sqlglot hides inside that "comment" is live SQL.
+# `[\x00-\x20]` is space plus every control character, which is what MySQL's
+# "whitespace or control character" means (`sql/sql_lex.cc`: the lexer peeks at
+# the byte after the second dash and tests `my_isspace || my_iscntrl`). A `--`
+# at the very end of the text is reported as well. MySQL does read THAT as a
+# comment -- its statement buffer is NUL-terminated and NUL is a control
+# character -- so refusing it is an over-rejection, but a free one: nothing can
+# hide after it.
+_BARE_DASH_COMMENT_RE: "re.Pattern[str]" = re.compile(r"--(?![\x00-\x20])")
+
+# Dialects whose servers apply the rule above.
+_DASH_COMMENT_STRICT_DIALECTS: Set[str] = {"mysql", "mariadb"}
+
 
 def _is_dangerous_function_name(name: str) -> bool:
     """True if `name` (case-folded, unquoted) is a dangerous SQL function."""
@@ -343,6 +360,52 @@ def _version_comment_offsets(query: str, dialect: Optional[str]) -> List[int]:
         caller may go on to classify.
     """
     return [m.start() for m in _VERSION_COMMENT_RE.finditer(query)]
+
+
+def _bare_dash_comment_offsets(query: str, dialect: Optional[str]) -> List[int]:
+    """Offsets of ``--`` sequences MySQL/MariaDB would not read as a comment.
+
+    MySQL and MariaDB require whitespace or a control character after the second
+    dash before ``--`` begins a comment; sqlglot starts a line comment at ``--``
+    regardless. Everything sqlglot then treats as comment text is live SQL to
+    the server, so a statement can be hidden from the statement-type allowlist
+    entirely: sqlglot reads ``SELECT 1 --'\\n'; DELETE FROM items -- '`` as one
+    ``Select`` whose alias is the string ``; DELETE FROM items -- ``, while
+    MySQL reads ``1 - -'\\n'``, then a statement separator, then the ``DELETE``.
+
+    Refuse the query rather than try to classify text that only one side of the
+    pair can see -- the same choice `_version_comment_offsets` makes, and for
+    the same reason. Every occurrence in the raw text is reported, including
+    one inside quoted text: telling data from a delimiter would need a second
+    reader of the query that agrees with the engine on every quoting rule, and
+    that divergence is what this defect class is made of. The cost is
+    over-rejecting the rare arithmetic that writes ``a--1`` with no space, and
+    a ``--`` that really is data (``LIKE '%--%'``); the refusal message names a
+    rewrite for each.
+
+    This closes the ``--`` divergence only. At least one more of the same shape
+    is still open, and needs a non-default ``sql_mode``: under
+    ``NO_BACKSLASH_ESCAPES`` sqlglot still honours ``\\'`` as an escape, so
+    ``SELECT 'a\\'; DELETE FROM items; -- '`` parses as one ``Select`` whose
+    string literal swallows the write, while the server ends the string at
+    ``'a\\'`` and runs the ``DELETE`` -- and the trailing ``-- `` is a legal
+    comment, so nothing here fires. The same holds for ``"`` under
+    ``ANSI_QUOTES``.
+
+    Args:
+        query: The raw query text.
+        dialect: The sqlglot dialect name, or None if it is not known. Only
+            MySQL-compatible servers apply the whitespace rule, so any other
+            dialect reports nothing: there, ``--`` really is a comment and
+            sqlglot and the engine agree.
+
+    Returns:
+        The offset of each such ``--``. Empty for a query the caller may go on
+        to classify.
+    """
+    if dialect not in _DASH_COMMENT_STRICT_DIALECTS:
+        return []
+    return [m.start() for m in _BARE_DASH_COMMENT_RE.finditer(query)]
 
 
 def _creates_table(into: Any) -> bool:
@@ -880,6 +943,26 @@ class SQLChatAgent(ChatAgent):
                 "inspect. Rewrite the query without it, or ask the operator "
                 "to set `allow_dangerous_operations=True` on the SQLChatAgent "
                 "config."
+            )
+
+        # A `--` with nothing white after it is not a comment to MySQL or
+        # MariaDB, but is one to sqlglot, so a whole statement can hide inside
+        # what sqlglot reads as comment text while the engine still runs it.
+        dash_offsets = _bare_dash_comment_offsets(query, dialect)
+        if dash_offsets:
+            logger.warning(
+                f"SQLChatAgent rejected query with a `--` not followed by "
+                f"whitespace at {dash_offsets}: {query!r}"
+            )
+            return (
+                "Query REJECTED for safety: it contains `--` that is not "
+                "followed by whitespace, which MySQL/MariaDB do not read as a "
+                "comment while the statement-type check does, so text the "
+                "database would run cannot be inspected. Put a space after "
+                "`--` to start a comment, write subtraction as `a - -1`, build "
+                "a literal two dashes with `CONCAT('-','-')`, or ask the "
+                "operator to set `allow_dangerous_operations=True` on the "
+                "SQLChatAgent config."
             )
 
         try:
