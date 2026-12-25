@@ -240,3 +240,34 @@ def test_top_level_json_field_never_crashes():
         # Should never crash, just return empty string or found value
         result = top_level_json_field(malformed, "recipient")
         assert isinstance(result, (str, int, float, bool, type(None)))
+
+
+DOUBLED_BRACE_ARGS = '{{"query": "weather in Paris"}}'
+"""Tool args an LLM emits when the prompt was written as a Python format string.
+
+As a Python literal this is a *set* containing a dict, so `ast.literal_eval`
+raises `TypeError: unhashable type: 'dict'` -- not ValueError/SyntaxError.
+"""
+
+
+def test_parse_imperfect_json_doubled_brace():
+    """A doubled brace must fall through to repair_json, not raise TypeError.
+
+    See langroid issue #1311: the TypeError from `ast.literal_eval` escaped
+    `parse_imperfect_json` entirely, skipping the repair_json and YAML
+    fallbacks, so callers never saw the documented ValueError either.
+    """
+    assert parse_imperfect_json(DOUBLED_BRACE_ARGS) == {"query": "weather in Paris"}
+
+
+def test_parse_function_args_doubled_brace():
+    """`OpenAIGPT._parse_function_args` must parse doubled-brace tool args.
+
+    It catches only (SyntaxError, ValueError), so a TypeError raised deeper
+    down propagated out to the caller instead of being handled here.
+    """
+    from langroid.language_models.openai_gpt import OpenAIGPT
+
+    content, args_dict = OpenAIGPT._parse_function_args(DOUBLED_BRACE_ARGS)
+    assert content == ""
+    assert args_dict == {"query": "weather in Paris"}
