@@ -59,6 +59,14 @@ SAFE = [
     # ...as do the two grouped reductions that take a method name.
     "df.groupby('state')['income'].filter('any')",
     "df.groupby('state')['income'].filter('all', True)",
+    # `pivot_table`'s aggfunc stays usable for every reduction on the
+    # allowlist, by keyword, as a list, positionally, and by omission.
+    "df.pivot_table(index='state', values='income', aggfunc='mean')",
+    "df.pivot_table(index='state', values='income', aggfunc='size')",
+    "df.pivot_table(index='state', values='income', aggfunc=['sum', 'mean'])",
+    "df.pivot_table(index='state', values='income', aggfunc=('min', 'max'))",
+    "df.pivot_table('income', 'state', None, 'sum')",
+    "df.pivot_table(index='state', values='income')",
 ]
 
 DEEP_EXPR = "df" + "[0]" * 26  # depth bomb (26 > MAX_DEPTH)
@@ -225,6 +233,38 @@ BLOCK_WITH_MSG = [
     # Series is a mapping whose keys come from the data.
     ("df.filter(**df.iloc[0])", r"'\*\*' keyword unpacking not allowed"),
     ("df.head(**df.iloc[0])", r"'\*\*' keyword unpacking not allowed"),
+    # `pivot_table` forwards a string `aggfunc` to GroupBy.agg, where it is a
+    # method NAME that pandas resolves and calls -- without consulting
+    # WHITELISTED_DF_METHODS. `expanding` and `rolling` are in
+    # POTENTIALLY_DANGEROUS_DF_METHODS, i.e. off the allowlist on purpose.
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='expanding')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='plot')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='rolling')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    # A list is resolved element-wise, so one bad name is enough.
+    (
+        "df.pivot_table(index='state', values='income', aggfunc=['sum', 'expanding'])",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    # The positional spelling of the same argument (values, index, columns,
+    # aggfunc).
+    (
+        "df.pivot_table('income', 'state', None, 'expanding')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    # A string whose value the validator cannot see, taken from the data.
+    (
+        "df.pivot_table(index='state', values='income', aggfunc=df['income'].name)",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
 ]
 
 
@@ -388,6 +428,89 @@ def test_groupby_filter_write_expression_would_otherwise_write(tmp_path):
 
     assert target.exists(), "payload did not write its file; the test is vacuous"
     assert target.read_text().strip() == "pwned"
+
+
+# ---------------------------------------------------------------------------
+# `pivot_table(aggfunc='<name>')` -- the same name-dispatch defect as above.
+#
+# `pivot_table` forwards `aggfunc` to GroupBy.agg, and a string there is a
+# method NAME that pandas resolves with getattr and calls, with no reference
+# to WHITELISTED_DF_METHODS. A string constant is data, so the
+# GHSA-jccq-v27v-rhjv argument check passes it. A string `aggfunc` (or a list
+# of them) is now restricted to an allowlist of reductions.
+# ---------------------------------------------------------------------------
+
+_PIVOT_AGGFUNC_EXPR = "df.pivot_table(index='name', values='age', aggfunc={!r})"
+_AGGFUNC_REFUSED = "aggfunc of 'pivot_table' must be one of the reductions"
+
+
+def test_pandas_eval_refuses_pivot_table_aggfunc_method_name():
+    """TableChatAgent.pandas_eval must refuse a non-reduction aggfunc name."""
+    from types import SimpleNamespace
+
+    from langroid.agent.special.table_chat_agent import (
+        PandasEvalTool,
+        TableChatAgent,
+        TableChatAgentConfig,
+    )
+
+    agent = SimpleNamespace(
+        sent_expression=False,
+        df=_DF,
+        config=TableChatAgentConfig(data=_DF),
+    )
+    assert agent.config.full_eval is False, "test must exercise the default path"
+
+    result = TableChatAgent.pandas_eval(
+        agent, PandasEvalTool(expression=_PIVOT_AGGFUNC_EXPR.format("expanding"))
+    )
+
+    assert "UnsafeCommandError" in result, result
+    assert _AGGFUNC_REFUSED in result, result
+
+
+def test_pivot_table_aggfunc_name_is_really_dispatched_by_pandas():
+    """Counter-check: pandas resolves and CALLS the named method.
+
+    Without this, the refusals above would also pass against a pandas that
+    never treats `aggfunc` as a method name -- that is, they would prove
+    nothing about the defect. The validator is bypassed deliberately here (as
+    `full_eval=True` does) to show the dispatch is live.
+
+    A name pandas cannot resolve is rejected by pandas itself with "not a
+    valid function"; `expanding` and `rolling`, both removed from the
+    allowlist on purpose (POTENTIALLY_DANGEROUS_DF_METHODS), get past that
+    point and fail from *inside* the method they reached.
+    """
+    unresolvable = _PIVOT_AGGFUNC_EXPR.format("no_such_method_xyz")
+    with pytest.raises(AttributeError, match="not a valid function"):
+        _eval_via_safe_globals(unresolvable)
+
+    # GroupBy.rolling() was entered and complained about its own missing
+    # `window` argument -- it could only do so having been called.
+    with pytest.raises(ValueError, match="window"):
+        _eval_via_safe_globals(_PIVOT_AGGFUNC_EXPR.format("rolling"))
+
+    # GroupBy.expanding() was entered too, and returned a windowing object
+    # that pivot_table cannot aggregate with.
+    with pytest.raises(AttributeError) as exc:
+        _eval_via_safe_globals(_PIVOT_AGGFUNC_EXPR.format("expanding"))
+    assert "not a valid function" not in str(exc.value), str(exc.value)
+    assert "Expanding" in str(exc.value), str(exc.value)
+
+
+def test_pivot_table_callable_aggfunc_unchanged():
+    """A callable `aggfunc` keeps the error it had before this change.
+
+    `aggfunc=df.eval` is a callable reference, refused by the
+    GHSA-jccq-v27v-rhjv argument check, which runs first; the new reduction
+    allowlist must not take over its message. `aggfunc=len` stays an
+    unexpected variable.
+    """
+    with pytest.raises(UnsafeCommandError, match=r"must be a literal"):
+        sanitize_command("df.pivot_table(index='name', aggfunc=df.eval)")
+    with pytest.raises(UnsafeCommandError, match=r"unexpected variable 'len'"):
+        sanitize_command("df.pivot_table(index='name', aggfunc=len)")
 
 
 # ---------------------------------------------------------------------------
