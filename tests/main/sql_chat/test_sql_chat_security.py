@@ -647,10 +647,10 @@ def test_nested_write_kinds_across_dialects(dialect, query, expected):
 # version number carried in the comment -- while sqlglot reads
 # both as comments. (`/*M!` is MariaDB-only syntax, and it is refused on every
 # dialect anyway: a MySQL-compatible server may well be MariaDB, and the agent
-# does not ask. On a real `mariadb+...` engine `_sqlglot_dialect()` passes
-# `mariadb` through unmapped, sqlglot has no such dialect and raises, and the
-# checks here fail closed -- which predates this fix and refuses every query
-# on such an engine.) A query
+# does not ask. A real `mariadb+...` engine now reads as sqlglot's `mysql`
+# dialect -- see tests/main/sql_chat/test_sql_chat_sqlglot_compat.py -- so the
+# checks here run on such an engine instead of failing closed on an unknown
+# dialect, as they did while `mariadb` was passed through unmapped.) A query
 # wrapped entirely in one parsed to `[None]`, which the validator skipped, so
 # a write ran under the SELECT-only default; a query with one appended parsed
 # as an ordinary Select with the payload stashed in the node's comments.

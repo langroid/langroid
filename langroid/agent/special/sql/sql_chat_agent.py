@@ -830,8 +830,15 @@ class SQLChatAgent(ChatAgent):
         if self.engine is None:
             return None
         name: str = str(self.engine.dialect.name)
-        # sqlglot uses 'postgres', not 'postgresql'; 'tsql' for MSSQL.
-        mapping: Dict[str, str] = {"postgresql": "postgres", "mssql": "tsql"}
+        # sqlglot uses 'postgres', not 'postgresql'; 'tsql' for MSSQL; and it
+        # has no 'mariadb' dialect, so a MariaDB engine must read as 'mysql'
+        # (an unknown dialect name makes `sqlglot.parse` raise, which the
+        # validator reports as an unparseable query).
+        mapping: Dict[str, str] = {
+            "postgresql": "postgres",
+            "mssql": "tsql",
+            "mariadb": "mysql",
+        }
         return mapping.get(name, name)
 
     def _validate_query(self, query: str) -> Optional[str]:
