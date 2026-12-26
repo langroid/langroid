@@ -19,9 +19,10 @@ No LLM or network access is needed.
 
 import re
 from pathlib import Path
-from typing import Any, Iterator, List, Tuple
+from typing import Any, Iterator, List
 
 import pytest
+from packaging.version import Version
 
 from langroid.exceptions import LangroidImportError
 
@@ -61,7 +62,7 @@ Base = declarative_base()
 # below check name existence against the INSTALLED sqlglot, so neither can
 # catch this constant being wrong. Closing that needs a CI job that installs
 # the floor version.
-MIN_SQLGLOT: Tuple[int, int, int] = (25, 21, 0)
+MIN_SQLGLOT: Version = Version("25.21.0")
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[3]
 
@@ -94,25 +95,23 @@ def _make_agent(session: Session, **cfg_kwargs: Any) -> SQLChatAgent:
     return SQLChatAgent(cfg)
 
 
-def _version_tuple(version: str) -> Tuple[int, ...]:
-    """Parse a plain numeric version string into a comparable tuple.
+def _version(version: str) -> Version:
+    """Parse a version string into a PEP 440 comparable version.
 
-    Only the leading numeric components are kept, so a pre-release or dev
-    segment (sqlglot does publish ``...dev0`` releases) truncates the tuple
-    instead of raising.
+    ``packaging`` is used rather than a hand-rolled numeric split because a
+    split that merely truncates at the first non-numeric component makes a
+    pre-release compare EQUAL to the release it names: ``25.21.0.dev0``
+    would satisfy a ``>=25.21.0`` floor it is actually below. sqlglot does
+    publish ``...dev0`` releases, and ``packaging`` orders them correctly.
+    It is a pytest dependency, so it is always present where tests run.
 
     Args:
-        version: A dotted version, e.g. ``"25.21.0"`` or ``"26.0.0.dev0"``.
+        version: A PEP 440 version, e.g. ``"25.21.0"`` or ``"26.0.0.dev0"``.
 
     Returns:
-        The leading numeric components as a tuple of ints.
+        The parsed version.
     """
-    parts: List[int] = []
-    for part in version.split("."):
-        if not part.isdigit():
-            break
-        parts.append(int(part))
-    return tuple(parts)
+    return Version(version)
 
 
 def _declared_sqlglot_floors() -> List[str]:
@@ -141,7 +140,7 @@ def test_every_declared_sqlglot_floor_is_high_enough() -> None:
     assert len(floors) == 5, f"expected 5 sqlglot pins, found {len(floors)}"
     assert len(set(floors)) == 1, f"inconsistent sqlglot floors: {set(floors)}"
     for floor in floors:
-        assert _version_tuple(floor) >= MIN_SQLGLOT, (
+        assert _version(floor) >= MIN_SQLGLOT, (
             f"declared sqlglot floor {floor} is below {MIN_SQLGLOT}, where "
             f"`sqlglot.expressions.Alter` first exists"
         )
@@ -151,12 +150,27 @@ def test_installed_sqlglot_satisfies_the_declared_floor() -> None:
     """The sqlglot actually installed must satisfy what pyproject declares."""
     floors = _declared_sqlglot_floors()
     assert floors, "no 'sqlglot>=' requirement found in pyproject.toml"
-    installed = _version_tuple(sqlglot.__version__.split("+")[0])
+    installed = _version(sqlglot.__version__)
     for floor in floors:
-        assert installed >= _version_tuple(floor), (
+        assert installed >= _version(floor), (
             f"installed sqlglot {sqlglot.__version__} is below the declared "
             f"floor {floor}"
         )
+
+
+def test_version_comparison_orders_prereleases_below_the_release() -> None:
+    """A `...dev0` of the floor must NOT satisfy the floor.
+
+    Pins the ordering the two tests above rely on: a numeric-truncating
+    parse would make `25.21.0.dev0` compare equal to `25.21.0` and so pass
+    a floor it is below. The two control assertions keep this from passing
+    vacuously if `_version` ever stops comparing at all.
+    """
+    assert _version("25.21.0.dev0") < MIN_SQLGLOT
+    assert _version("25.20.999") < MIN_SQLGLOT
+    # Controls: the release itself and a later one do satisfy the floor.
+    assert _version("25.21.0") >= MIN_SQLGLOT
+    assert _version("30.13.0") >= MIN_SQLGLOT
 
 
 def test_every_referenced_sqlglot_expression_exists() -> None:
