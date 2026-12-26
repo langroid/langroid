@@ -141,8 +141,11 @@ def test_every_declared_sqlglot_floor_is_high_enough() -> None:
     assert len(set(floors)) == 1, f"inconsistent sqlglot floors: {set(floors)}"
     for floor in floors:
         assert _version(floor) >= MIN_SQLGLOT, (
-            f"declared sqlglot floor {floor} is below {MIN_SQLGLOT}, where "
-            f"`sqlglot.expressions.Alter` first exists"
+            f"declared sqlglot floor {floor} is below {MIN_SQLGLOT}: "
+            f"`sqlglot.expressions.Alter` is missing before 25.11.0 (so "
+            f"`_validate_query` raises AttributeError), and `MERGE ... "
+            f"RETURNING` inside a CTE is unparseable before 25.21.0 (so the "
+            f"security suite is red) -- see MIN_SQLGLOT above"
         )
 
 
