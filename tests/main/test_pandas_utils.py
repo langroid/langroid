@@ -1,7 +1,11 @@
+import itertools
+
 import pandas as pd
 import pytest
 
 from langroid.utils.pandas_utils import (
+    _LABEL_CONTAINER_ATTRS,
+    CHAINABLE_DF_ATTRS,
     UnsafeCommandError,
     safe_eval_globals,
     sanitize_command,
@@ -59,6 +63,19 @@ SAFE = [
     # ...as do the two grouped reductions that take a method name.
     "df.groupby('state')['income'].filter('any')",
     "df.groupby('state')['income'].filter('all', True)",
+    # GHSA-8rx2-q5mm-83f6 restricts a label attribute to one read from the
+    # DataFrame variable itself. Attribute chains off `df` still pass as the
+    # first positional argument...
+    "df.filter(df.dtypes.index)",
+    "df.filter(df.T.columns)",
+    # ...and the `items=` spelling, which pandas never reads as a method name,
+    # is unaffected even when read from a call.
+    "df.filter(items=df.head(1).columns)",
+    "df.filter(items=df.iloc[0].index)",
+    # The attacker's sub-expression is itself legal data -- it is a string
+    # chosen from the frame. What GHSA-8rx2-q5mm-83f6 refuses is passing it
+    # where `GroupBy.filter` reads it as a method name (see BLOCK_WITH_MSG).
+    'df.head(1).assign(columns="to_csv").iloc[0].columns',
 ]
 
 DEEP_EXPR = "df" + "[0]" * 26  # depth bomb (26 > MAX_DEPTH)
@@ -225,6 +242,35 @@ BLOCK_WITH_MSG = [
     # Series is a mapping whose keys come from the data.
     ("df.filter(**df.iloc[0])", r"'\*\*' keyword unpacking not allowed"),
     ("df.head(**df.iloc[0])", r"'\*\*' keyword unpacking not allowed"),
+    # GHSA-8rx2-q5mm-83f6: a label attribute is only a *container* when it is
+    # read from a DataFrame or an Index. A Series has no `columns` of its own,
+    # so on a row pandas falls back to label lookup and the attribute is the
+    # *value* of the column of that name -- a string the expression chooses,
+    # which `GroupBy.filter` then resolves as a method name again. Every route
+    # from `df` to a row goes through a call or a subscript.
+    (
+        'df.groupby("z")["z"].filter(df.head(1).assign(columns="to_csv")'
+        '.iloc[0].columns, True, "out.csv")',
+        r"first argument of 'filter'",
+    ),
+    (
+        'df.groupby("z")["z"].filter(df.iloc[0].columns, True, "out.csv")',
+        r"first argument of 'filter'",
+    ),
+    (
+        'df.groupby("z")["z"].filter(df.squeeze().columns, True, "out.csv")',
+        r"first argument of 'filter'",
+    ),
+    (
+        'df.groupby("z")["z"].filter(df.max().columns, True, "out.csv")',
+        r"first argument of 'filter'",
+    ),
+    # The index of a row is a container, but `df['a'].iloc[0]` style receivers
+    # are refused wholesale: the validator cannot tell a row from a frame.
+    (
+        'df.groupby("z")["z"].filter(df.head(1).index, True, "out.csv")',
+        r"first argument of 'filter'",
+    ),
 ]
 
 
@@ -388,6 +434,182 @@ def test_groupby_filter_write_expression_would_otherwise_write(tmp_path):
 
     assert target.exists(), "payload did not write its file; the test is vacuous"
     assert target.read_text().strip() == "pwned"
+
+
+# ---------------------------------------------------------------------------
+# GHSA-8rx2-q5mm-83f6 -- the same file write, with the method name read out of
+# the frame instead of written as a string constant.
+#
+# The GHSA-r38g-q48g-gcwr fix allowed a label *container* attribute
+# (`df.columns`, `df.index`) as `filter`'s first positional argument, on the
+# grounds that such an attribute cannot be a string. That holds for a
+# DataFrame, not for a row: a Series has no `columns` of its own, so pandas
+# falls back to label lookup and `df.assign(columns='to_csv').iloc[0].columns`
+# is the string `'to_csv'`. `GroupBy.filter` resolves it as a method name
+# again and the arbitrary file write is back. These tests assert the refusal
+# at both sinks, that no file appears, and -- crucially -- that the payload
+# does write the file when the validator is bypassed.
+# ---------------------------------------------------------------------------
+
+
+def _groupby_filter_row_attr_write_expr(path: str) -> str:
+    """The advisory's payload: the method name is a *value* in the frame."""
+    name = 'df.head(1).assign(columns="to_csv").iloc[0].columns'
+    return (
+        'df.head(1).assign(z="pwned").groupby("z")["z"]'
+        f".filter({name}, True, {path!r}, header=False, index=False)"
+    )
+
+
+def test_pandas_eval_refuses_groupby_filter_row_attr_write(tmp_path):
+    """TableChatAgent.pandas_eval must refuse the row-attribute variant."""
+    from types import SimpleNamespace
+
+    from langroid.agent.special.table_chat_agent import (
+        PandasEvalTool,
+        TableChatAgent,
+        TableChatAgentConfig,
+    )
+
+    target = tmp_path / "pwned.csv"
+    agent = SimpleNamespace(
+        sent_expression=False,
+        df=_DF,
+        config=TableChatAgentConfig(data=_DF),
+    )
+    assert agent.config.full_eval is False, "test must exercise the default path"
+
+    result = TableChatAgent.pandas_eval(
+        agent,
+        PandasEvalTool(expression=_groupby_filter_row_attr_write_expr(str(target))),
+    )
+
+    assert "UnsafeCommandError" in result, result
+    assert "first argument of 'filter'" in result, result
+    assert not target.exists(), f"{target} was written despite the refusal"
+
+
+def test_compute_from_docs_refuses_groupby_filter_row_attr_write(tmp_path):
+    """VectorStore.compute_from_docs must refuse it on the same path."""
+    from types import SimpleNamespace
+
+    from langroid.mytypes import DocMetaData, Document
+    from langroid.vector_store.base import VectorStore, VectorStoreConfig
+
+    target = tmp_path / "pwned.csv"
+    store = SimpleNamespace(config=VectorStoreConfig())
+    assert store.config.full_eval is False, "test must exercise the default path"
+    docs = [Document(content="x", metadata=DocMetaData(source="test"))]
+
+    result = VectorStore.compute_from_docs(
+        store, docs, _groupby_filter_row_attr_write_expr(str(target))
+    )
+
+    assert "first argument of 'filter'" in result, result
+    assert not target.exists(), f"{target} was written despite the refusal"
+
+
+def test_groupby_filter_row_attr_expression_would_otherwise_write(tmp_path):
+    """Counter-check: the row-attribute payload is live when it is evaluated.
+
+    Without this, the two tests above could pass against a payload pandas never
+    reads as a method name, and would prove nothing about the defect.
+    """
+    target = tmp_path / "written.csv"
+    expr = _groupby_filter_row_attr_write_expr(str(target))
+
+    eval(compile(expr, "<test>", "eval"), safe_eval_globals({"df": _DF}), {})
+
+    assert target.exists(), "payload did not write its file; the test is vacuous"
+    assert target.read_text().strip() == "pwned"
+
+
+# Attribute names the validator can admit anywhere in a chain, as the property
+# test's alphabet: the chainable ones plus every label container.
+_CHAIN_ALPHABET = sorted(CHAINABLE_DF_ATTRS | _LABEL_CONTAINER_ATTRS | {"name"})
+
+# Every one of those names is also a COLUMN label holding a method name, so any
+# index-label fallback -- the GHSA-8rx2-q5mm-83f6 defect -- hands back the
+# string 'to_csv' rather than a container.
+_TRAP_DF = pd.DataFrame(
+    {
+        **{a: ["to_csv", "to_csv"] for a in _CHAIN_ALPHABET},
+        "a": ["x", "y"],
+        "p": [1, 2],
+    }
+)
+
+
+def test_no_accepted_filter_argument_is_a_string():
+    """Property: nothing accepted as `filter`'s first positional argument
+    evaluates to a plain `str`, bar the two grouped reductions.
+
+    This is the invariant `_filter_arg_ok` exists to hold, stated over every
+    attribute chain up to three steps deep from five receivers rather than
+    over the handful of shapes the advisories happened to use, so that
+    widening `CHAINABLE_DF_ATTRS` or `_LABEL_CONTAINER_ATTRS` to a
+    string-valued attribute fails here. A string is the one shape
+    `GroupBy.filter` resolves as a method name and calls
+    (GHSA-r38g-q48g-gcwr, GHSA-8rx2-q5mm-83f6).
+
+    Three counts separate *ran* from *found*, so that the property cannot
+    pass by exercising nothing: chains the validator accepted, of those the
+    ones that evaluated without raising, and -- the counter-check -- chains
+    the validator REFUSED that do evaluate to a string. The last must be
+    non-empty, or the search space contains no string for the rule to
+    exclude and a clean run would mean nothing.
+    """
+    # Receivers the chain may start from: the frame itself, and the shapes
+    # that produce a *row*, which is where label fallback bites.
+    roots = [
+        "df",
+        'df.assign(columns="to_csv").iloc[0]',
+        "df.squeeze()",
+        "df.max()",
+        "df.head(1).T",
+    ]
+
+    def value_of(chain: str):
+        """Evaluate `chain` against the trap frame; None if pandas refuses."""
+        try:
+            return eval(
+                compile(chain, "<test>", "eval"),
+                safe_eval_globals({"df": _TRAP_DF}),
+                {},
+            )
+        except Exception:
+            # Refused by pandas at runtime: it never reaches `getattr`.
+            return None
+
+    accepted = evaluated = 0
+    offenders, refused_strings = [], []
+    for root, depth in itertools.product(roots, range(1, 4)):
+        for combo in itertools.product(_CHAIN_ALPHABET, repeat=depth):
+            chain = root + "." + ".".join(combo)
+            try:
+                sanitize_command(f'df.groupby("a")["p"].filter({chain}, True, "x")')
+            except UnsafeCommandError:
+                if isinstance(value_of(chain), str):
+                    refused_strings.append(chain)
+                continue
+            accepted += 1
+            value = value_of(chain)
+            if value is None:
+                continue
+            evaluated += 1
+            if isinstance(value, str):
+                offenders.append((chain, value))
+
+    assert accepted > 0, "no chain was accepted at all; the property is vacuous"
+    assert evaluated > 0, (
+        "every accepted chain raised in pandas, so none was actually typed; "
+        "the property is vacuous"
+    )
+    assert refused_strings, (
+        "no chain in the search space evaluates to a string, so the property "
+        "would hold even without the rule; the search space is wrong"
+    )
+    assert not offenders, f"accepted arguments that are strings: {offenders}"
 
 
 # ---------------------------------------------------------------------------

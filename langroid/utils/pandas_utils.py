@@ -396,6 +396,46 @@ _GROUPBY_FILTER_REDUCTIONS = {"all", "any"}
 _LABEL_CONTAINER_ATTRS = {"T", "axes", "columns", "dtypes", "index", "values"}
 
 
+def _attribute_chain_off_df(node: ast.AST) -> bool:
+    """Return True if *node* is the DataFrame variable, reached only through
+    attribute access.
+
+    An attribute in :data:`_LABEL_CONTAINER_ATTRS` holds a container only when
+    the object it is read from *defines* that attribute. A Series defines
+    ``index``, ``values``, ``axes`` and ``T``, but not ``columns``: for a name
+    it does not define, pandas falls back to index-label lookup, so on a row
+    the attribute is the **value** of the entry with that name, and the
+    expression chooses that value --
+    ``df.assign(columns='to_csv').iloc[0].columns`` is the string ``'to_csv'``
+    (GHSA-8rx2-q5mm-83f6, an incomplete fix for GHSA-r38g-q48g-gcwr).
+
+    Every route from the DataFrame to a *row* goes through a call
+    (``df.squeeze()``, ``df.max()``) or a subscript (``df.iloc[0]``,
+    ``df['a']``), so requiring a pure attribute chain off the variable itself
+    rules all of them out. What remains is reachable from the DataFrame by
+    attribute alone, and :func:`_arg_ok` / :func:`_pandas_valued` have already
+    confined the intermediate steps of that chain to
+    :data:`CHAINABLE_DF_ATTRS`: a DataFrame (``df.T``), an Index
+    (``df.columns``, ``df.index``) or the dtypes Series (``df.dtypes``). Label
+    lookup on that one Series yields a dtype -- a numpy one, an
+    ``ExtensionDtype`` for an extension column, or a Series of them where the
+    label is duplicated -- and never a string, so no chain this function
+    admits can be read as a method name.
+    :meth:`CommandValidator.visit_Name` has also rejected every variable but
+    the one the caller bound as the data frame; both call sites of
+    :func:`sanitize_command` bind a DataFrame to it.
+
+    Args:
+        node: The AST node the label attribute is read from.
+
+    Returns:
+        True if *node* is an attribute chain rooted at the DataFrame variable.
+    """
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return isinstance(node, ast.Name)
+
+
 def _filter_arg_ok(node: ast.AST) -> bool:
     """Return True if *node* is an acceptable first argument of ``filter``.
 
@@ -416,13 +456,23 @@ def _filter_arg_ok(node: ast.AST) -> bool:
     string. The two reductions in :data:`_GROUPBY_FILTER_REDUCTIONS` stay
     permitted as the one string form that is a genuine grouped filter.
 
-    Refusing everything else costs exactly two positional forms that passed
-    before: ``filter(<allowlisted call>)``, e.g. ``filter(df.head(2))``; and a
-    slice or index of a label container, ``filter(df.columns[:2])``. The
-    ``items=`` spelling of both still works -- ``items=df.head(2)``,
-    ``items=df.columns[:2]`` -- and so do ``like=``, positional label
-    sequences, ``df.columns`` / ``df.columns.values`` / ``df.index``, and the
-    two reductions. (``filter(df.columns.tolist())`` is refused here too, but
+    Refusing everything else costs the positional forms that passed before
+    GHSA-r38g-q48g-gcwr but are not one of the shapes above:
+    ``filter(<allowlisted call>)``, e.g. ``filter(df.head(2))``; a slice or
+    index of a label container, ``filter(df.columns[:2])``; an expression
+    building a sequence, ``filter(['a'] + ['b'])``; and -- the one this
+    function stopped accepting for GHSA-8rx2-q5mm-83f6, the rest having gone
+    with the earlier fix -- a label attribute read from anything but the
+    DataFrame variable itself, ``filter(df.head(2).columns)``. Each is still
+    accepted under ``items=``, where pandas cannot read it as a method name
+    (whether pandas then likes the value is its own business:
+    ``items=df.head(2)`` validates but raises, as it did before either fix).
+    Also still accepted:
+    ``like=``, positional label sequences, and every label attribute reached
+    from the variable by attribute access alone: ``df.columns``,
+    ``df.columns.values``, ``df.index``, ``df.T.columns``,
+    ``df.dtypes.index``, and the two reductions.
+    (``filter(df.columns.tolist())`` is refused here too, but
     was refused before this change as well and under its own message, since
     ``tolist`` is not an allowlisted method; ``items=df.columns.tolist()`` is
     refused for the same reason, before and after.)
@@ -437,7 +487,12 @@ def _filter_arg_ok(node: ast.AST) -> bool:
         node: The AST node of the first positional argument of ``filter``.
 
     Returns:
-        True if the node cannot be read by pandas as a method name.
+        True if the node is either one of the two reductions in
+        :data:`_GROUPBY_FILTER_REDUCTIONS`, which pandas does read as a method
+        name, or a shape that cannot evaluate to a string at all: a sequence
+        display, whose elements :func:`_arg_ok` checks, or a label, value or
+        dtype attribute read off the data frame -- which is a container, or,
+        reached through ``dtypes``, a dtype.
     """
     if isinstance(node, ast.Constant):
         return node.value in _GROUPBY_FILTER_REDUCTIONS
@@ -452,7 +507,12 @@ def _filter_arg_ok(node: ast.AST) -> bool:
         # ``name`` is excluded although it is such an attribute: it evaluates
         # to a single *string* (a column label, or an index label that may come
         # from the data), which is the one shape this check exists to refuse.
-        return node.attr in _LABEL_CONTAINER_ATTRS
+        # The attribute must also be read from the DataFrame variable itself:
+        # on a *row* the same name is a column's value, which the expression
+        # picks (GHSA-8rx2-q5mm-83f6). See :func:`_attribute_chain_off_df`.
+        return node.attr in _LABEL_CONTAINER_ATTRS and _attribute_chain_off_df(
+            node.value
+        )
     return False
 
 
@@ -599,7 +659,9 @@ class CommandValidator(ast.NodeVisitor):
             if node.args and not _filter_arg_ok(node.args[0]):
                 raise UnsafeCommandError(
                     "first argument of 'filter' must be a sequence of labels, "
-                    "a label attribute such as df.columns, or 'any'/'all'"
+                    "a label attribute read from the data frame itself such "
+                    "as df.columns, or 'any'/'all'; pass anything else as "
+                    "items=..., which pandas never reads as a method name"
                 )
 
     # Names
