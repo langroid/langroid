@@ -408,6 +408,110 @@ def _bare_dash_comment_offsets(query: str, dialect: Optional[str]) -> List[int]:
     return [m.start() for m in _BARE_DASH_COMMENT_RE.finditer(query)]
 
 
+def _requote_tsql_aliases(query: str) -> str:
+    """Re-render a validated T-SQL query with every alias name quoted.
+
+    T-SQL needs no separator between statements, so SQL Server runs
+    ``SELECT 1 DELETE FROM items`` as a ``SELECT`` and then a ``DELETE``, while
+    sqlglot reads one ``Select`` whose projection is *aliased* ``DELETE``.
+    Validating that parse and then sending the original text to the server
+    therefore performs a write the statement allowlist never authorized
+    (GHSA-5v53-fvqf-3gq2); ``SELECT * FROM items EXEC ('...')``,
+    ``SELECT 1 SHUTDOWN``, ``SELECT 1 CHECKPOINT``, ``SELECT 1 COMMIT`` and
+    ``SELECT 1 RECONFIGURE`` are misread the same way.
+
+    A statement keyword that follows a complete expression or table reference
+    can only be absorbed as an alias, so quoting alias names and sending the
+    re-rendered text makes the server read the statement boundaries the
+    validator read: the misread keyword arrives as ``[DELETE]``, a quoted
+    identifier that cannot begin a statement. ``]`` inside such an identifier
+    is doubled by sqlglot, so the quoting cannot itself be escaped.
+
+    Only alias names are quoted -- not every identifier -- because sqlglot
+    renders some valid T-SQL differently when all identifiers are quoted
+    (``FROM #tmp`` becomes ``FROM #[tmp]``, which SQL Server rejects). An
+    ``Alias`` directly under a function call is skipped as well: sqlglot models
+    the type argument of ``PARSE(value AS type)`` that way, and bracketing it
+    (``PARSE('1' AS [INT])``) is not valid T-SQL. Nothing reopens, because a
+    keyword absorbed inside an argument list follows an *incomplete* statement
+    (``SELECT PARSE(``), which cannot start a new one on the server.
+
+    What comes back is NOT the original text with brackets added: it is a full
+    sqlglot tsql-to-tsql re-render, whose fidelity is bounded by sqlglot's tsql
+    generator, and some rewrites change meaning. Observed:
+    ``SYSDATETIME()`` -> ``GETDATE()`` (100ns precision down to ~3.33ms, no
+    error), ``APPROX_COUNT_DISTINCT(a)`` -> ``APPROX_DISTINCT(a)`` (not a SQL
+    Server function, so the read fails), ``JSON_QUERY(a, '$.x')`` ->
+    ``ISNULL(JSON_QUERY(...), JSON_VALUE(...))`` (a value where the original
+    gave NULL), ``DATENAME(month, a)`` -> ``FORMAT(...)`` (language dependent),
+    ``DATEDIFF(day, a, b)`` gaining CASTs (loses index sargability), and unknown
+    function and table-valued-function names upper-cased (breaks on a
+    case-sensitive collation). These come from the parse, not the generation, so
+    no generator option avoids them -- any mechanism that executes the validated
+    tree inherits them. Refusing instead was measured and is worse: a
+    keyword-alias denylist derived from sqlglot's own tsql tokenizer misses
+    ``SHUTDOWN``, ``CHECKPOINT``, ``RECONFIGURE``, ``BACKUP``, ``RESTORE``,
+    ``DENY``, ``DBCC``, ``WAITFOR``, ``THROW``, ``RAISERROR`` and ``SAVE``,
+    while refusing ordinary aliases such as ``AS date``, ``AS text``,
+    ``AS rows`` and ``AS first``.
+
+    The blast radius is therefore held to queries that actually carry an
+    unquoted alias name: when the quoting pass changes nothing, the caller is
+    handed back the original text, since no unquoted alias means no keyword was
+    absorbed into one.
+
+    Args:
+        query: The query text, already accepted by `_validate_query`.
+
+    Returns:
+        `query` unchanged when no alias name needed quoting; otherwise the
+        parsed statements re-rendered as T-SQL with those names quoted.
+
+    Raises:
+        ValueError: If the query cannot be parsed and re-rendered. The caller
+            must refuse the query, never fall back to the original text.
+    """
+    try:
+        statements = sqlglot.parse(query, read="tsql")
+    except Exception as e:
+        raise ValueError(f"it could not be parsed as T-SQL ({e})") from e
+    parsed: List[Any] = [stmt for stmt in statements if stmt is not None]
+    if not parsed or len(parsed) != len(statements):
+        raise ValueError("part of it holds no parseable T-SQL statement")
+    rendered: List[str] = []
+    quoted_any = False
+    for stmt in parsed:
+        for node in stmt.walk():
+            if isinstance(node, sqlglot_exp.Alias):
+                if isinstance(node.parent, sqlglot_exp.Func):
+                    # A data type, not an alias: see the note above.
+                    continue
+                names = [node.args.get("alias")]
+            elif isinstance(node, sqlglot_exp.TableAlias):
+                names = [node.args.get("this"), *(node.args.get("columns") or [])]
+            elif isinstance(node, sqlglot_exp.Column) and isinstance(
+                node.parent, sqlglot_exp.Group
+            ):
+                # After `GROUP BY ... WITH ROLLUP` (or `WITH CUBE`) sqlglot
+                # reads a trailing bare keyword as one more grouping column,
+                # not as an alias: `... WITH ROLLUP SHUTDOWN`. Quote grouping
+                # columns too, so such a keyword reaches the server as an
+                # identifier and cannot start a statement.
+                names = [node.args.get("this")]
+            else:
+                continue
+            for name in names:
+                if isinstance(name, sqlglot_exp.Identifier) and not name.args.get(
+                    "quoted"
+                ):
+                    name.set("quoted", True)
+                    quoted_any = True
+        rendered.append(stmt.sql("tsql"))
+    if not quoted_any:
+        return query
+    return ";\n".join(rendered)
+
+
 def _creates_table(into: Any) -> bool:
     """Whether a Select's ``into`` arg names a table rather than a variable.
 
@@ -492,6 +596,15 @@ def _nested_write_kinds(stmt: Any, kind_map: Dict[Any, str]) -> Set[str]:
         selects.append(stmt)
     if any(_creates_table(sel.args.get("into")) for sel in selects):
         kinds.add("CREATE")
+    # A procedural block or an unparsed statement nested inside another
+    # statement is never part of a read: sqlglot falls back to `Command` for
+    # statements it cannot parse, and T-SQL `IF ... BEGIN ... END` parses as an
+    # `IfBlock` / `Block`. After `GROUP BY ... WITH ROLLUP` such a block can
+    # follow a SELECT with no separator and run as its own statement
+    # (GHSA-5v53-fvqf-3gq2), so count it as a COMMAND.
+    procedural = (sqlglot_exp.Command, sqlglot_exp.IfBlock, sqlglot_exp.Block)
+    if any(node is not stmt for node in stmt.find_all(*procedural)):
+        kinds.add("COMMAND")
     return kinds
 
 
@@ -904,6 +1017,32 @@ class SQLChatAgent(ChatAgent):
         }
         return mapping.get(name, name)
 
+    def _executable_query(self, query: str) -> str:
+        """The SQL text to send to the engine for an already-validated `query`.
+
+        `_validate_query` classifies what sqlglot parsed, so the engine must
+        receive what sqlglot parsed and not the raw text -- on SQL Server the
+        two can disagree about where one statement ends and the next begins
+        (GHSA-5v53-fvqf-3gq2). Other dialects require a separator between
+        statements, so sqlglot and the engine agree there and the text is
+        passed through unchanged.
+
+        Args:
+            query: The query text, already accepted by `_validate_query`.
+
+        Returns:
+            The SQL to execute.
+
+        Raises:
+            ValueError: If the query cannot be re-rendered for the dialect.
+                The caller must refuse the query, never execute `query`.
+        """
+        if self.config.allow_dangerous_operations:
+            return query
+        if self._sqlglot_dialect() != "tsql":
+            return query
+        return _requote_tsql_aliases(query)
+
     def _validate_query(self, query: str) -> Optional[str]:
         """
         Check whether `query` is permitted under the agent's security config.
@@ -1119,6 +1258,26 @@ class SQLChatAgent(ChatAgent):
         self.used_run_query = True
 
         rejection = self._validate_query(query)
+        if rejection is None:
+            # The engine must run the statements the validator classified, not
+            # the raw text: on SQL Server the two disagree about statement
+            # boundaries (GHSA-5v53-fvqf-3gq2). Fail closed -- a query that
+            # cannot be re-rendered is refused, never executed as written.
+            try:
+                query = self._executable_query(query)
+            except Exception as e:
+                logger.warning(
+                    f"SQLChatAgent rejected query it could not re-render for "
+                    f"the engine ({e}): {msg.query!r}"
+                )
+                rejection = (
+                    f"Query REJECTED for safety: {e}, so the statements the "
+                    f"database would run cannot be shown to be the ones that "
+                    f"were checked against the allowed list. Reissue it as a "
+                    f"single plain statement, or ask the operator to set "
+                    f"`allow_dangerous_operations=True` on the SQLChatAgent "
+                    f"config."
+                )
         if rejection is not None:
             return f"""
         Below is the result from your use of the TOOL `{RunQueryTool.name()}`:

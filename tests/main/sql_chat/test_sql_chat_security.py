@@ -5,6 +5,8 @@ These tests exercise `_validate_query` and `run_query` directly without an
 LLM, so they don't require API credentials.
 """
 
+import re
+
 import pytest
 
 from langroid.exceptions import LangroidImportError
@@ -24,6 +26,7 @@ from langroid.agent.special.sql.sql_chat_agent import (
     SQLChatAgentConfig,
     _bare_dash_comment_offsets,
     _nested_write_kinds,
+    _requote_tsql_aliases,
     _version_comment_offsets,
 )
 from langroid.agent.special.sql.utils.tools import RunQueryTool
@@ -895,6 +898,68 @@ def test_bare_dash_comment_offsets_ignores_other_dialects(dialect):
     assert _bare_dash_comment_offsets(_DASH_HIDDEN_DELETE, dialect) == []
 
 
+# GHSA-5v53-fvqf-3gq2: on SQL Server a statement needs no separator, so the
+# engine and sqlglot disagree about where a statement ends. `SELECT 1 DELETE
+# FROM items` runs a SELECT and then a DELETE on the server, while sqlglot
+# reads one Select whose projection is aliased `DELETE` -- so the validator
+# approves a write the allowlist never authorized. The fix sends the engine the
+# statements the validator parsed, with alias names quoted.
+# ---------------------------------------------------------------------------
+
+
+class _RecordingSession:
+    """Wraps a real session and records the SQL text handed to `execute`."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.executed: list = []
+
+    def execute(self, clause, *args, **kwargs):
+        self.executed.append(str(clause))
+        return self._inner.execute(clause, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+_TSQL_MISREADS = [
+    # (query, the keyword the server would run as its own statement)
+    ("SELECT 1 DELETE FROM items", "DELETE"),
+    ("SELECT 1 DELETE FROM items WHERE id = 1", "DELETE"),
+    ("SELECT 1\nDELETE FROM items", "DELETE"),
+    ("SELECT * FROM items EXEC ('UPDATE items SET name = 1')", "EXEC"),
+    ("SELECT * FROM items EXECUTE ('x')", "EXECUTE"),
+    ("SELECT 1 SHUTDOWN", "SHUTDOWN"),
+    ("SELECT 1 CHECKPOINT", "CHECKPOINT"),
+    ("SELECT 1 COMMIT", "COMMIT"),
+    ("SELECT 1 RECONFIGURE", "RECONFIGURE"),
+    ("SELECT id FROM items DELETE", "DELETE"),
+    # After WITH ROLLUP / WITH CUBE, sqlglot reads the keyword as a grouping
+    # column, not an alias.
+    ("SELECT id FROM items GROUP BY id WITH ROLLUP SHUTDOWN", "SHUTDOWN"),
+    ("SELECT id FROM items GROUP BY id WITH CUBE\nRECONFIGURE", "RECONFIGURE"),
+]
+
+
+@pytest.mark.parametrize("query, keyword", _TSQL_MISREADS)
+def test_ghsa_5v53_misread_keyword_is_quoted(query, keyword):
+    """The keyword the engine would run as a statement comes back quoted."""
+    rendered = _requote_tsql_aliases(query)
+    assert f"[{keyword}]" in rendered
+    # ...and nowhere does it still stand unquoted, where T-SQL would read it
+    # as the start of the next statement.
+    assert not re.search(rf"(?<!\[){keyword}\b", rendered, re.IGNORECASE)
+
+
+def test_ghsa_5v53_bracket_in_a_misread_argument_cannot_escape_the_quoting():
+    """A `]` inside the absorbed text is doubled, so it cannot close the
+    bracket and reopen a statement."""
+    rendered = _requote_tsql_aliases(
+        "SELECT * FROM items EXEC ('x] DELETE FROM items --')"
+    )
+    assert rendered == "SELECT * FROM items AS [EXEC]([x]] DELETE FROM items --])"
+
+
 @pytest.mark.parametrize(
     "query, expected",
     [
@@ -932,6 +997,75 @@ def test_dash_dash_hidden_statement_is_rejected(session, dialect, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "query, expected",
+    [
+        # Ordinary reads are passed through essentially as written; only an
+        # alias name gains brackets, which is semantically inert in T-SQL.
+        ("SELECT id, name FROM items", "SELECT id, name FROM items"),
+        (
+            "SELECT TOP 5 a, b FROM t WHERE a > 1 ORDER BY b",
+            "SELECT TOP 5 a, b FROM t WHERE a > 1 ORDER BY b",
+        ),
+        (
+            "SELECT COUNT(*) AS n FROM items GROUP BY name",
+            "SELECT COUNT(*) AS [n] FROM items GROUP BY [name]",
+        ),
+        ("SELECT 1 AS [DELETE]", "SELECT 1 AS [DELETE]"),
+        # Quoting only alias names keeps forms that sqlglot renders wrongly
+        # when every identifier is quoted (`#tmp` -> `#[tmp]`) intact.
+        ("SELECT * FROM #tmp", "SELECT * FROM #tmp"),
+        ("SELECT * FROM items WITH (NOLOCK)", "SELECT * FROM items WITH (NOLOCK)"),
+        (
+            "SELECT a.x AS xx, b.y FROM a INNER JOIN b ON a.id = b.id",
+            "SELECT a.x AS [xx], b.y FROM a INNER JOIN b ON a.id = b.id",
+        ),
+    ],
+)
+def test_ghsa_5v53_legitimate_tsql_reads_are_preserved(query, expected):
+    assert _requote_tsql_aliases(query) == expected
+
+
+def test_ghsa_5v53_requote_fails_closed_on_unparseable_tsql():
+    """The helper raises rather than hand back text it could not parse."""
+    with pytest.raises(ValueError):
+        _requote_tsql_aliases("SELECT 1 FROM")
+
+
+def test_ghsa_5v53_requote_fails_closed_on_a_commented_out_statement():
+    with pytest.raises(ValueError):
+        _requote_tsql_aliases("/* nothing here */")
+
+
+@pytest.mark.parametrize("query, keyword", _TSQL_MISREADS)
+def test_ghsa_5v53_run_query_sends_the_validated_statement(
+    session, query, keyword, monkeypatch
+):
+    """End to end: the text that reaches the engine carries no bare keyword."""
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: "tsql")
+    assert agent._sqlglot_dialect() == "tsql"
+    recorder = _RecordingSession(session)
+    agent.Session = recorder
+
+    agent.run_query(RunQueryTool(query=query))
+
+    assert len(recorder.executed) == 1, recorder.executed
+    sent = recorder.executed[0]
+    assert f"[{keyword}]" in sent
+    assert not re.search(rf"(?<!\[){keyword}\b", sent, re.IGNORECASE)
+
+
+def test_ghsa_5v53_run_query_still_returns_rows_for_the_rewritten_select(
+    session, monkeypatch
+):
+    """The rewrite must leave a working SELECT, not just a safe one."""
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: "tsql")
+    result = agent.run_query(RunQueryTool(query="SELECT name AS nm FROM items"))
+    assert "a" in result
+
+
+@pytest.mark.parametrize(
     "query",
     [
         "SELECT id, name FROM items",
@@ -952,3 +1086,118 @@ def test_dash_dash_check_is_skipped_for_dangerous_operations(session, monkeypatc
     agent = _make_agent(session, allow_dangerous_operations=True)
     monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: "mysql")
     assert agent._validate_query(_DASH_HIDDEN_DELETE) is None
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "DELETE FROM items",
+        "SELECT 1; DELETE FROM items",
+        "SELECT * FROM items DELETE FROM items",
+    ],
+)
+def test_ghsa_5v53_plain_writes_are_still_rejected(session, query, monkeypatch):
+    """The statement allowlist still refuses the unambiguous forms."""
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: "tsql")
+    assert agent._validate_query(query) is not None
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql", "sqlite", None])
+def test_ghsa_5v53_other_dialects_are_passed_through_unchanged(
+    session, dialect, monkeypatch
+):
+    """Only T-SQL lets a statement follow without a separator, so only T-SQL
+    is re-rendered; elsewhere the engine receives the text as written."""
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: dialect)
+    query = "SELECT COUNT(*) AS n FROM items"
+    assert agent._executable_query(query) == query
+
+
+def test_ghsa_5v53_dangerous_operations_opt_out_is_honoured(session, monkeypatch):
+    """`allow_dangerous_operations=True` means the operator supplies the
+    sandbox, so the text is not rewritten."""
+    agent = _make_agent(session, allow_dangerous_operations=True)
+    monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: "tsql")
+    query = "SELECT 1 DELETE FROM items"
+    assert agent._executable_query(query) == query
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # Nothing here carries an unquoted alias, so the caller gets the
+        # original text back and sqlglot's tsql generator never sees it. Each
+        # of these is a rewrite the generator WOULD apply, and some change
+        # meaning: SYSDATETIME loses precision silently, APPROX_DISTINCT is
+        # not a SQL Server function at all, JSON_QUERY gains an ISNULL that
+        # returns a value where the original returned NULL, DATENAME becomes
+        # language-dependent FORMAT, DATEDIFF gains sargability-killing CASTs,
+        # and an unknown TVF name is upper-cased (fatal on a case-sensitive
+        # collation).
+        "SELECT SYSDATETIME()",
+        "SELECT APPROX_COUNT_DISTINCT(a) FROM t",
+        "SELECT JSON_QUERY(a, '$.x') FROM t",
+        "SELECT DATENAME(month, a) FROM t",
+        "SELECT DATEDIFF(day, a, b) FROM t",
+        "SELECT * FROM dbo.myTvf(1)",
+        "SELECT * FROM t WHERE a IS NOT NULL",
+        "SELECT id, name FROM items",
+    ],
+)
+def test_ghsa_5v53_no_alias_to_quote_means_no_rewrite_at_all(query):
+    """A query with no unquoted alias is handed back byte for byte.
+
+    No unquoted alias means no keyword was absorbed into one, so the raw text
+    is exactly as safe as the re-render would have been -- and this keeps the
+    generator\'s lossy rewrites off the execution path for every such query.
+    """
+    assert _requote_tsql_aliases(query) is query
+
+
+def test_ghsa_5v53_a_type_argument_is_not_an_alias():
+    """``PARSE(value AS type)`` models its TYPE as an ``Alias``.
+
+    Bracketing it would emit ``PARSE(\'1\' AS [INT])``, which SQL Server
+    rejects: the grammar wants a data-type token there, not a delimited
+    identifier. An ``Alias`` directly under a function call is therefore
+    skipped.
+    """
+    query = "SELECT PARSE('1' AS INT)"
+    assert _requote_tsql_aliases(query) == query
+
+
+def test_ghsa_5v53_a_keyword_in_an_argument_list_is_left_alone():
+    """...and skipping those aliases reopens nothing.
+
+    ``SELECT PARSE(`` is an INCOMPLETE statement, so a keyword absorbed inside
+    the argument list cannot begin a new statement on the server -- unlike one
+    that follows a complete expression or table reference.
+    """
+    query = "SELECT PARSE('x' AS DELETE)"
+    assert _requote_tsql_aliases(query) == query
+
+
+def test_ghsa_5v53_a_keyword_alias_is_still_quoted_outside_a_call():
+    """The Func exemption must not leak out to the enclosing projection."""
+    rendered = _requote_tsql_aliases("SELECT PARSE('1' AS INT) DELETE")
+    assert "[DELETE]" in rendered
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT [id] FROM items GROUP BY [id] WITH ROLLUP "
+        "IF 1 = 1 BEGIN TRUNCATE TABLE items END",
+        "SELECT COUNT(*) FROM items GROUP BY [id] WITH CUBE "
+        "IF 1 = 1 BEGIN TRUNCATE TABLE items END",
+    ],
+)
+def test_ghsa_5v53_procedural_block_after_rollup_is_refused(
+    session, query, monkeypatch
+):
+    """An IF/BEGIN block sqlglot nests inside the GROUP BY is not a read."""
+    agent = _make_agent(session)
+    monkeypatch.setattr(agent, "_sqlglot_dialect", lambda: "tsql")
+    assert agent._validate_query(query) is not None
