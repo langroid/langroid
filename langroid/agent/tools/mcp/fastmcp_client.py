@@ -12,6 +12,7 @@ from typing import (
     Dict,
     List,
     Literal,
+    NoReturn,
     Optional,
     Set,
     Tuple,
@@ -43,6 +44,7 @@ from mcp.client.session import (
     LoggingFnT,
     MessageHandlerFnT,
 )
+from referencing import Registry
 
 try:
     # MCP SDK v1, i.e. fastmcp 2.x and 3.x. `MCPError` is the SDK v2 spelling,
@@ -85,6 +87,42 @@ FastMCPServerSpec: TypeAlias = (
 _REF_IN_PROGRESS = object()
 
 
+class _RemoteRefRefused(Exception):
+    """A ``$ref`` pointed outside the document and was not retrieved."""
+
+
+def _refuse_remote_ref(uri: str) -> NoReturn:
+    """Registry retriever that never leaves the process.
+
+    Args:
+        uri: The reference `jsonschema` wanted to retrieve.
+
+    Raises:
+        _RemoteRefRefused: Always.
+    """
+    raise _RemoteRefRefused(uri)
+
+
+# `jsonschema`'s DEFAULT retriever fetches any `$ref` it does not already know,
+# including `http://`, `https://` and `file://` URLs -- it warns that this "can
+# be a security vulnerability" and plans to make it an error. An MCP server
+# describes its own tools, so its `inputSchema` is attacker-controlled whenever
+# the server is remote or compromised, and `_schema_allows_null` runs over every
+# property while the tools are being LOADED, before any tool is called. Left on
+# the default, a `tools/list` answer could make the Langroid host issue requests
+# from its own network position (reaching services bound to its loopback
+# interface), open local files with the process's permissions, and block on a
+# fetch the server holds open -- freezing a shared event loop for every user.
+#
+# This registry has NO resources and a retriever that always raises, so nothing
+# outside the document is ever fetched. A `$ref` into the document itself still
+# resolves: the root schema is the base resource, and in-document pointers never
+# reach the retriever. A `$ref` that leaves the document now raises, which
+# `_schema_allows_null` already treats as "not nullable" -- the same answer it
+# has always given a dangling reference.
+_NO_REMOTE_REFS: Registry = Registry(retrieve=_refuse_remote_ref)  # type: ignore[call-arg]
+
+
 def _schema_allows_null(schema: Any, root: Dict[str, Any]) -> bool:
     """Whether one parameter's MCP input schema accepts a JSON ``null``.
 
@@ -105,10 +143,11 @@ def _schema_allows_null(schema: Any, root: Dict[str, Any]) -> bool:
     reference anywhere into it resolves -- not only into its ``$defs``.
 
     A schema that cannot be evaluated at all -- malformed, dangling ``$ref``,
-    reference cycle -- counts as NOT nullable. That is the conservative answer:
-    the null is then dropped, exactly as the previous `exclude_none=True`
-    behavior did, so a schema we cannot read can never turn a working call into
-    a rejected one.
+    reference cycle, or a ``$ref`` that points OUTSIDE the document (see
+    `_NO_REMOTE_REFS`, which refuses to retrieve one) -- counts as NOT nullable.
+    That is the conservative answer: the null is then dropped, exactly as the
+    previous `exclude_none=True` behavior did, so a schema we cannot read can
+    never turn a working call into a rejected one.
 
     Args:
         schema: The JSON-Schema node for a single parameter.
@@ -125,8 +164,11 @@ def _schema_allows_null(schema: Any, root: Dict[str, Any]) -> bool:
         return False
     try:
         # `evolve` keeps the validator's resolution context anchored at `root`
-        # while validating the parameter's own node.
-        validator = Draft202012Validator(root).evolve(schema=schema)
+        # while validating the parameter's own node. `registry` replaces
+        # `jsonschema`'s fetch-anything default; see `_NO_REMOTE_REFS`.
+        validator = Draft202012Validator(root, registry=_NO_REMOTE_REFS).evolve(
+            schema=schema
+        )
         return bool(validator.is_valid(None))
     except Exception:
         # Unresolvable reference, or RecursionError from a self-referential
