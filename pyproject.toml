@@ -379,6 +379,9 @@ exclude = [
     "**/__pycache__",
     "**/*.pyc",
     "**/node_modules/**",
+    # agent worktrees live inside the checkout; "langroid/" above would
+    # otherwise also match their copies of the package
+    ".worktrees/",
 ]
 
 [tool.black]
