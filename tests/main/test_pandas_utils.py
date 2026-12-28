@@ -676,6 +676,37 @@ def test_no_accepted_filter_argument_is_a_string():
 _PIVOT_AGGFUNC_EXPR = "df.pivot_table(index='name', values='age', aggfunc={!r})"
 _AGGFUNC_REFUSED = "aggfunc of 'pivot_table' must be one of the reductions"
 
+# The two groups `test_every_allowlisted_aggfunc_reduction_is_usable` pivots
+# on, and what each allowlisted reduction must produce for them. Worked out
+# WITHOUT pandas -- Python's `statistics` module and plain arithmetic -- so
+# that the test compares pandas against an independent answer rather than
+# against itself. `std`, `var` and `sem` are the sample (ddof=1) forms pandas
+# uses, and `skew` is the adjusted Fisher-Pearson G1 that `Series.skew`
+# computes:  n/((n-1)(n-2)) * sum((x-mean)^3) / s^3, with s the sample stdev.
+# Alice's ages are symmetric about their mean, hence a skew of exactly 0.
+_ALICE_AGES = [25, 31, 28]
+_BOB_AGES = [30, 42, 35]
+_AGGFUNC_EXPECTED = {
+    "all": (True, True),
+    "any": (True, True),
+    "count": (3, 3),
+    "first": (25, 30),
+    "last": (28, 35),
+    "max": (31, 42),
+    "mean": (28, 35.666666666666664),
+    "median": (28, 35),
+    "min": (25, 30),
+    "nunique": (3, 3),
+    "prod": (21700, 44100),
+    "quantile": (28, 35),
+    "sem": (1.7320508075688774, 3.4801021696368504),
+    "size": (3, 3),
+    "skew": (0.0, 0.4916130499426107),
+    "std": (3.0, 6.027713773341708),
+    "sum": (84, 107),
+    "var": (9, 36.333333333333336),
+}
+
 
 def test_pandas_eval_refuses_pivot_table_aggfunc_method_name():
     """TableChatAgent.pandas_eval must refuse a non-reduction aggfunc name."""
@@ -744,14 +775,12 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
     flagged them as previously accepted expressions this change had started
     refusing.
 
-    "Works" is asserted as *pandas aggregated with it*: it neither rejected
-    the name (`AttributeError: ... not a valid function`, what an unresolvable
-    name gets) nor returned a windowing object instead of an aggregate (what
-    `expanding`/`rolling` do, per
-    `test_pivot_table_aggfunc_name_is_really_dispatched_by_pandas`). The
-    result is one scalar per group, so the groups themselves are checked
-    (`aggfunc='size'` yields a Series rather than a DataFrame; both carry that
-    index).
+    "Works" is asserted as *pandas computed THAT reduction*, by comparing
+    against `_AGGFUNC_EXPECTED` -- values worked out independently of pandas
+    (Python's `statistics` module and plain arithmetic over the two groups).
+    Checking only the result's type, index and non-emptiness would be too
+    weak: a `pivot_table` that ignored `aggfunc` entirely and always returned
+    the group means would satisfy all three.
 
     Two shapes of the call are deliberate, and `_DF` fits neither:
 
@@ -762,11 +791,24 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
       attribute 'columns'` -- a pandas quirk, not a sandbox refusal, and not
       this rule's business. The validator accepts that spelling either way
       (see SAFE).
+
+    Separating *ran* from *found*: the loop counts the names it checked and
+    asserts that count equals both the size of the allowlist and the size of
+    the expected-value table, so the test cannot pass by iterating over a
+    shrunken (or empty) allowlist, and a name added to the allowlist without
+    an expected value fails here rather than going unchecked.
     """
+    assert _AGGFUNC_EXPECTED.keys() == _AGGFUNC_REDUCTIONS, (
+        "the expected-value table and the allowlist have diverged: "
+        f"only in allowlist={_AGGFUNC_REDUCTIONS - _AGGFUNC_EXPECTED.keys()}, "
+        f"only in table={_AGGFUNC_EXPECTED.keys() - _AGGFUNC_REDUCTIONS}"
+    )
+
     frame = pd.DataFrame(
-        {"name": ["Alice"] * 3 + ["Bob"] * 3, "age": [25, 31, 28, 30, 42, 35]}
+        {"name": ["Alice"] * 3 + ["Bob"] * 3, "age": _ALICE_AGES + _BOB_AGES}
     )
     expr_form = "df.pivot_table(index='name', aggfunc={!r})"
+    checked = 0
     for name in sorted(_AGGFUNC_REDUCTIONS):
         expr = expr_form.format(name)
         # The validator admits it...
@@ -785,6 +827,39 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
             "Bob",
         ], f"aggfunc={name!r} did not aggregate per group: {result!r}"
         assert not result.empty, f"aggfunc={name!r} produced no values"
+
+        # `size` reduces to a Series; every other name to a one-column frame.
+        values = result if isinstance(result, pd.Series) else result["age"]
+        expected = _AGGFUNC_EXPECTED[name]
+        for group, want in zip(("Alice", "Bob"), expected):
+            got = values[group]
+            assert got == pytest.approx(want), (
+                f"aggfunc={name!r} did not compute that reduction for {group}: "
+                f"expected {want!r}, got {got!r}"
+            )
+        checked += 1
+
+    assert checked == len(_AGGFUNC_REDUCTIONS) == len(_AGGFUNC_EXPECTED), (
+        f"checked {checked} names, allowlist has {len(_AGGFUNC_REDUCTIONS)}, "
+        f"expected-value table has {len(_AGGFUNC_EXPECTED)}"
+    )
+
+
+def test_pivot_table_built_aggfunc_list_is_refused():
+    """A BUILT list of reduction names is refused, deliberately.
+
+    `aggfunc=['sum'] + ['mean']` names only allowlisted reductions and worked
+    before this rule, so this is a real over-rejection -- recorded here as
+    accepted rather than left to be rediscovered. `_aggfunc_ok` takes literal
+    lists and tuples only: deciding what a BinOp evaluates to would mean
+    evaluating it, which is the one thing the validator must not do. The
+    refusal names the reductions it accepts, so the literal spelling
+    (pinned in SAFE) is a one-step rewrite.
+    """
+    with pytest.raises(UnsafeCommandError, match=_AGGFUNC_REFUSED):
+        sanitize_command("df.pivot_table(index='name', aggfunc=['sum'] + ['mean'])")
+    # The literal spelling of the same thing is accepted.
+    sanitize_command("df.pivot_table(index='name', aggfunc=['sum', 'mean'])")
 
 
 def test_pivot_table_callable_aggfunc_unchanged():

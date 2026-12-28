@@ -577,10 +577,18 @@ def _aggfunc_ok(node: ast.AST) -> bool:
     the fix is an allowlist of reductions rather than a check on shape: a
     constant must name one of :data:`_AGGFUNC_REDUCTIONS`, and a list or tuple
     (``aggfunc=['sum', 'mean']``, which pandas resolves element-wise) must
-    hold only those. Every other node is refused, because anything that is not
-    a literal reduction name is either something pandas cannot use as an
-    aggregation anyway, or a string whose value this check cannot see -- a
-    data-derived one such as ``df['income'].name`` included.
+    hold only those. Every other node is refused. For most of them that costs
+    nothing, since a string whose value this check cannot see is exactly the
+    hole being closed -- a data-derived one such as ``df['income'].name``
+    included.
+
+    It does over-reject one harmless shape: an expression that *builds* a list
+    of literal reduction names, such as ``aggfunc=['sum'] + ['mean']``, worked
+    before this rule and is refused now. Recognised and accepted, not
+    overlooked -- evaluating such an expression is the one thing this
+    validator must not do, and the refusal names the reductions it will take,
+    so the literal spelling is a one-step rewrite. (The same already applied
+    to ``filter``; see :func:`_filter_arg_ok`.)
 
     A callable ``aggfunc`` is unaffected by this function: a reference such as
     ``aggfunc=df.eval`` is already refused by :func:`_arg_ok`, which runs
