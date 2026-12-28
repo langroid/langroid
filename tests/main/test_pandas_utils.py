@@ -755,9 +755,18 @@ def test_pivot_table_aggfunc_name_is_really_dispatched_by_pandas():
     `full_eval=True` does) to show the dispatch is live.
 
     A name pandas cannot resolve is rejected by pandas itself with "not a
-    valid function"; `expanding` and `rolling`, both removed from the
+    valid function". `expanding` and `rolling`, both removed from the
     allowlist on purpose (POTENTIALLY_DANGEROUS_DF_METHODS), get past that
-    point and fail from *inside* the method they reached.
+    point -- which is the whole claim -- and the two then differ in where
+    they fail, each way proving the call happened:
+
+    - `rolling` raises from *inside* the method, complaining about its own
+      missing `window` argument. It could only do that having been entered.
+    - `expanding` is entered and RETURNS, handing back an `Expanding`
+      windowing object; the failure comes afterwards, when `pivot_table`
+      tries to aggregate with that object. The name in the error is the
+      evidence -- pandas could only have built an `Expanding` by calling
+      `GroupBy.expanding()`.
     """
     unresolvable = _PIVOT_AGGFUNC_EXPR.format("no_such_method_xyz")
     with pytest.raises(AttributeError, match="not a valid function"):
@@ -768,8 +777,9 @@ def test_pivot_table_aggfunc_name_is_really_dispatched_by_pandas():
     with pytest.raises(ValueError, match="window"):
         _eval_via_safe_globals(_PIVOT_AGGFUNC_EXPR.format("rolling"))
 
-    # GroupBy.expanding() was entered too, and returned a windowing object
-    # that pivot_table cannot aggregate with.
+    # GroupBy.expanding() was entered too, but it RETURNED -- the failure
+    # here is pivot_table's, trying to aggregate with the Expanding object it
+    # got back. That object's name is the proof the method was called.
     with pytest.raises(AttributeError) as exc:
         _eval_via_safe_globals(_PIVOT_AGGFUNC_EXPR.format("expanding"))
     assert "not a valid function" not in str(exc.value), str(exc.value)
@@ -797,8 +807,10 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
 
     Two shapes of the call are deliberate, and `_DF` fits neither:
 
-    - Three rows per group, because `skew` is undefined below three points
-      and silently returns an empty frame rather than raising.
+    - Four rows per group -- more than three, because `skew` is undefined
+      below three points and silently returns an empty frame rather than
+      raising, and the fourth buys the spread the pairs need to tell the
+      reductions apart (see `_AGGFUNC_EXPECTED`).
     - `index=` only, no `values=`, because pandas itself breaks on
       `pivot_table(values=..., aggfunc='size')` with `'Series' object has no
       attribute 'columns'` -- a pandas quirk, not a sandbox refusal, and not
