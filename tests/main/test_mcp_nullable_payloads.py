@@ -1,10 +1,16 @@
 """MCP calls preserve explicit null arguments without changing defaults."""
 
+import contextlib
 import json
-from typing import Any, Dict
+import threading
+import warnings
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Tuple
 
 import pytest
 from fastmcp import FastMCP
+from jsonschema import Draft202012Validator
 from mcp.types import Tool
 from pydantic import BaseModel
 
@@ -114,6 +120,172 @@ def test_schema_allows_null_follows_refs_and_breaks_cycles() -> None:
     # rather than recursing forever or guessing that null is allowed.
     assert _schema_allows_null({"$ref": "#/$defs/Loop"}, root) is False
     assert _schema_allows_null({"$ref": "#/$defs/Missing"}, root) is False
+
+
+class _RecordingHandler(BaseHTTPRequestHandler):
+    """Records every path requested, and answers a nullable JSON schema.
+
+    `hits` is set on the subclass per test. Answering `{"type": "null"}`
+    rather than an error is what makes the tests discriminating: a followed
+    reference yields True, a refused one False.
+    """
+
+    hits: List[str] = []
+
+    def do_GET(self) -> None:  # noqa: N802
+        type(self).hits.append(self.path)
+        body = json.dumps({"type": "null"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        pass
+
+
+@contextlib.contextmanager
+def _recording_server() -> Iterator[Tuple[str, List[str]]]:
+    """A loopback HTTP server, as ``(base_url, hits)``.
+
+    Loopback-only, so the test needs no network and reaches nothing outside
+    the machine. The listening socket is closed on the way out:
+    ``shutdown()`` only stops ``serve_forever()``.
+    """
+    hits: List[str] = []
+    handler = type("Handler", (_RecordingHandler,), {"hits": hits})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}", hits
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+@pytest.fixture
+def no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a configured HTTP proxy out of the way of a loopback request.
+
+    `jsonschema`'s default retriever goes through `urllib.request`, which
+    honours `HTTP_PROXY`. In an environment that sets one without a matching
+    `NO_PROXY`, a loopback `$ref` would be sent to the proxy and fail --
+    producing zero hits and a caught exception, so the assertions below would
+    pass even with the fix reverted. Exempting loopback keeps the premise
+    assertion in `test_...does_not_fetch_a_remote_ref` able to fail loudly.
+    """
+    for var in (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+
+
+def test_schema_allows_null_does_not_fetch_a_remote_ref(no_proxy: None) -> None:
+    """A `$ref` to an http URL must not be retrieved.
+
+    An MCP server writes its own `inputSchema`, so a remote or compromised
+    server controls every `$ref` in it, and `_schema_allows_null` runs over
+    every property while the tools are being LOADED -- before any tool is
+    called. `jsonschema`'s default retriever would fetch the URL, letting
+    the server make this host issue requests from its own network position
+    and block on a fetch the server holds open.
+
+    Two phases, because "no hits" on its own is also what a blocked or
+    unreachable request looks like, and that would let this pass vacuously:
+
+    1. PREMISE -- the default retriever, with no registry, really does reach
+       this listener and really does read `{"type": "null"}` from it. If
+       anything in the environment stops that, this assertion fails rather
+       than making the next one pass for the wrong reason.
+    2. The actual check -- `_schema_allows_null` on the same URL records no
+       hit and answers False.
+    """
+    from langroid.agent.tools.mcp.fastmcp_client import _schema_allows_null
+
+    with _recording_server() as (base, hits):
+        # Phase 1: premise.
+        with warnings.catch_warnings():
+            # jsonschema warns that this default is a security risk, which is
+            # the entire point of the fix; here we are exercising it on purpose.
+            warnings.simplefilter("ignore", DeprecationWarning)
+            premise = Draft202012Validator({}).evolve(
+                schema={"$ref": f"{base}/premise"}
+            )
+            premise_allows_null = bool(premise.is_valid(None))
+        assert hits == ["/premise"], (
+            "the default retriever did not reach the loopback listener, so "
+            f"this test cannot tell a refusal from a failure: hits={hits}"
+        )
+        assert premise_allows_null is True, (
+            "the default retriever reached the listener but did not read a "
+            "nullable schema from it; the premise is broken"
+        )
+        hits.clear()
+
+        # Phase 2: the fix.
+        allows_null = _schema_allows_null({"$ref": f"{base}/hostile"}, {})
+
+    assert hits == [], f"the remote $ref was fetched: {hits}"
+    assert allows_null is False
+
+
+def test_schema_allows_null_does_not_read_a_file_ref(tmp_path: Path) -> None:
+    """A `$ref` to a `file://` URL must not be opened.
+
+    Same sink as the remote-fetch test, and the same attacker: the default
+    retriever opens `file://` URLs with the process's own permissions, which
+    leaks whether a local path exists and whether its contents validate.
+    The file holds a valid `{"type": "null"}` schema, so following the
+    reference would return True.
+    """
+    from langroid.agent.tools.mcp.fastmcp_client import _schema_allows_null
+
+    target = tmp_path / "local-schema.json"
+    target.write_text(json.dumps({"type": "null"}))
+    # Control: the file really is readable and really is a nullable schema,
+    # so False below means "not retrieved", not "retrieved something useless".
+    assert json.loads(target.read_text()) == {"type": "null"}
+    assert _schema_allows_null(json.loads(target.read_text()), {}) is True
+
+    assert _schema_allows_null({"$ref": target.as_uri()}, {}) is False
+
+
+def test_nullable_field_names_does_not_fetch_remote_refs(no_proxy: None) -> None:
+    """The whole-schema entry point must not fetch either.
+
+    `_schema_allows_null` is reached through `_nullable_field_names`, which is
+    what the tool-loading path actually calls, so pin the behaviour there too:
+    one ordinary property alongside a hostile one, to show that refusing the
+    reference does not disturb the rest of the schema.
+
+    The listener answers `{"type": "null"}`, so a followed reference would put
+    `hostile` in the returned set as well -- that is what makes the expected
+    `{"ok"}` discriminating, not merely "nothing crashed".
+    """
+    from langroid.agent.tools.mcp.fastmcp_client import _nullable_field_names
+
+    with _recording_server() as (base, hits):
+        properties = {
+            "ok": {"type": ["integer", "null"]},
+            "hostile": {"$ref": f"{base}/schema"},
+        }
+        root = {"type": "object", "properties": properties}
+        nullable = _nullable_field_names(properties, root)
+
+    assert hits == [], f"the remote $ref was fetched: {hits}"
+    # The in-document property is unaffected; only the hostile one is dropped.
+    assert nullable == {"ok"}
 
 
 @pytest.mark.asyncio

@@ -61,11 +61,15 @@ def parse_imperfect_json(json_string: str) -> Union[Dict[str, Any], List[Any]]:
         pass
 
     # Accept Python literals such as single quotes, True, and None.
+    # TypeError matters too: a doubled brace like '{{"a": 1}}' (which LLMs emit
+    # when a prompt was written as a Python format string) is a valid Python
+    # set literal containing a dict, so literal_eval raises
+    # "unhashable type: 'dict'" rather than ValueError/SyntaxError.
     try:
         result = ast.literal_eval(json_string)
         if isinstance(result, (dict, list)):
             return result
-    except (ValueError, SyntaxError):
+    except (ValueError, SyntaxError, TypeError):
         pass
 
     # If ast.literal_eval fails or returns non-dict/list, try repair_json
