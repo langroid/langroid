@@ -703,10 +703,13 @@ _AGGFUNC_REFUSED = "aggfunc of 'pivot_table' must be one of the reductions"
 #
 # The two groups are chosen so that the expected PAIRS tell the reductions
 # apart -- otherwise the test would accept pandas computing the wrong one of
-# two. Four unequal values per group, not in sorted order, so `first` differs
-# from both `min` and `max` and `last` from `max` and `median`; a repeat in
-# Alice's, so `nunique` differs from `count`; a zero in Bob's, so `all`
-# differs from `any` (and `prod` from everything).
+# two. It is the PAIR that has to differ, not each group's value, so a
+# coincidence inside one group is harmless as long as the other breaks it.
+# Four values per group, none in sorted order, so `first` differs from `min`
+# and `max` and `last` from `max` and `median` (Alice's `last` and `max` are
+# both 31; Bob's are 30 and 42, which separates the pair). Alice's values
+# repeat one score, so `nunique` differs from `count`; Bob's include a zero,
+# so `all` differs from `any`, and `prod` from everything.
 #
 # Two pairs share a value. `count` and `size` differ only over a missing
 # value and there is none here, but the test separates them by container
