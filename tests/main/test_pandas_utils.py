@@ -683,28 +683,41 @@ _AGGFUNC_REFUSED = "aggfunc of 'pivot_table' must be one of the reductions"
 # against itself. `std`, `var` and `sem` are the sample (ddof=1) forms pandas
 # uses, and `skew` is the adjusted Fisher-Pearson G1 that `Series.skew`
 # computes:  n/((n-1)(n-2)) * sum((x-mean)^3) / s^3, with s the sample stdev.
-# Alice's ages are symmetric about their mean, hence a skew of exactly 0.
-_ALICE_AGES = [25, 31, 28]
-_BOB_AGES = [30, 42, 35]
+#
+# The two groups are chosen so that the expected PAIRS tell the reductions
+# apart -- otherwise the test would accept pandas computing the wrong one of
+# two. Four unequal values per group, not in sorted order, so `first` differs
+# from both `min` and `max` and `last` from `max` and `median`; a repeat in
+# Alice's, so `nunique` differs from `count`; a zero in Bob's, so `all`
+# differs from `any` (and `prod` from everything).
+#
+# Exactly two pairs remain indistinguishable, both of them necessarily so:
+# `median` and `quantile`, since `quantile`'s default q is 0.5, which IS the
+# median; and `count` and `size`, which differ only in whether they count a
+# missing value, and there is none here. Introducing a NaN to separate those
+# two would make every other expected value a NaN-skipping variant for the
+# sake of one distinction, so they are left equal knowingly.
+_ALICE_SCORES = [28, 31, 25, 31]
+_BOB_SCORES = [35, 42, 0, 30]
 _AGGFUNC_EXPECTED = {
-    "all": (True, True),
+    "all": (True, False),
     "any": (True, True),
-    "count": (3, 3),
-    "first": (25, 30),
-    "last": (28, 35),
+    "count": (4, 4),
+    "first": (28, 35),
+    "last": (31, 30),
     "max": (31, 42),
-    "mean": (28, 35.666666666666664),
-    "median": (28, 35),
-    "min": (25, 30),
-    "nunique": (3, 3),
-    "prod": (21700, 44100),
-    "quantile": (28, 35),
-    "sem": (1.7320508075688774, 3.4801021696368504),
-    "size": (3, 3),
-    "skew": (0.0, 0.4916130499426107),
-    "std": (3.0, 6.027713773341708),
-    "sum": (84, 107),
-    "var": (9, 36.333333333333336),
+    "mean": (28.75, 26.75),
+    "median": (29.5, 32.5),
+    "min": (25, 0),
+    "nunique": (3, 4),
+    "prod": (672700, 0),
+    "quantile": (29.5, 32.5),
+    "sem": (1.4361406616345072, 9.25),
+    "size": (4, 4),
+    "skew": (-0.8545630383279713, -1.579254930606282),
+    "std": (2.8722813232690143, 18.5),
+    "sum": (115, 107),
+    "var": (8.25, 342.25),
 }
 
 
@@ -796,7 +809,9 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
     asserts that count equals both the size of the allowlist and the size of
     the expected-value table, so the test cannot pass by iterating over a
     shrunken (or empty) allowlist, and a name added to the allowlist without
-    an expected value fails here rather than going unchecked.
+    an expected value fails here rather than going unchecked. A closing
+    assertion pins that the fixture still tells the reductions apart, since
+    an assertion against a pair two reductions share proves little.
     """
     assert _AGGFUNC_EXPECTED.keys() == _AGGFUNC_REDUCTIONS, (
         "the expected-value table and the allowlist have diverged: "
@@ -805,7 +820,10 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
     )
 
     frame = pd.DataFrame(
-        {"name": ["Alice"] * 3 + ["Bob"] * 3, "age": _ALICE_AGES + _BOB_AGES}
+        {
+            "name": ["Alice"] * len(_ALICE_SCORES) + ["Bob"] * len(_BOB_SCORES),
+            "score": _ALICE_SCORES + _BOB_SCORES,
+        }
     )
     expr_form = "df.pivot_table(index='name', aggfunc={!r})"
     checked = 0
@@ -829,8 +847,10 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
         assert not result.empty, f"aggfunc={name!r} produced no values"
 
         # `size` reduces to a Series; every other name to a one-column frame.
-        values = result if isinstance(result, pd.Series) else result["age"]
+        values = result if isinstance(result, pd.Series) else result["score"]
         expected = _AGGFUNC_EXPECTED[name]
+        # zip() would silently skip a group if the tuple were short.
+        assert len(expected) == 2, f"aggfunc={name!r} expects a (Alice, Bob) pair"
         for group, want in zip(("Alice", "Bob"), expected):
             got = values[group]
             assert got == pytest.approx(want), (
@@ -842,6 +862,25 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
     assert checked == len(_AGGFUNC_REDUCTIONS) == len(_AGGFUNC_EXPECTED), (
         f"checked {checked} names, allowlist has {len(_AGGFUNC_REDUCTIONS)}, "
         f"expected-value table has {len(_AGGFUNC_EXPECTED)}"
+    )
+
+    # The comparison above is only as sharp as the fixture: two reductions
+    # with the same expected pair could be swapped for each other and still
+    # pass. Exactly two such pairs are tolerated, both inherent (see the
+    # comment on _AGGFUNC_EXPECTED); a fixture change that blunts the data
+    # and collides more of them must fail here rather than quietly weaken
+    # every assertion in the loop.
+    collisions = {
+        frozenset((a, b))
+        for a, b in itertools.combinations(sorted(_AGGFUNC_EXPECTED), 2)
+        if _AGGFUNC_EXPECTED[a] == _AGGFUNC_EXPECTED[b]
+    }
+    assert collisions == {
+        frozenset(("median", "quantile")),
+        frozenset(("count", "size")),
+    }, (
+        "fixture no longer tells the reductions apart: "
+        f"{sorted(map(sorted, collisions))}"
     )
 
 
