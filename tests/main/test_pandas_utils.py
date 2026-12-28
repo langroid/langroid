@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from langroid.utils.pandas_utils import (
+    _AGGFUNC_REDUCTIONS,
     _LABEL_CONTAINER_ATTRS,
     CHAINABLE_DF_ATTRS,
     UnsafeCommandError,
@@ -76,6 +77,24 @@ SAFE = [
     # chosen from the frame. What GHSA-8rx2-q5mm-83f6 refuses is passing it
     # where `GroupBy.filter` reads it as a method name (see BLOCK_WITH_MSG).
     'df.head(1).assign(columns="to_csv").iloc[0].columns',
+    # `pivot_table`'s aggfunc stays usable for every reduction on the
+    # allowlist, by keyword, as a list, positionally, and by omission.
+    "df.pivot_table(index='state', values='income', aggfunc='mean')",
+    "df.pivot_table(index='state', values='income', aggfunc='size')",
+    "df.pivot_table(index='state', values='income', aggfunc=['sum', 'mean'])",
+    "df.pivot_table(index='state', values='income', aggfunc=('min', 'max'))",
+    "df.pivot_table('income', 'state', None, 'sum')",
+    "df.pivot_table(index='state', values='income')",
+    # The six reductions added to the allowlist after review (prod, any, all,
+    # quantile, sem, skew): all were accepted before this change and pandas
+    # dispatches each of them, so refusing them would be an over-rejection.
+    "df.pivot_table(index='state', values='income', aggfunc='prod')",
+    "df.pivot_table(index='state', values='income', aggfunc='any')",
+    "df.pivot_table(index='state', values='income', aggfunc='all')",
+    "df.pivot_table(index='state', values='income', aggfunc='quantile')",
+    "df.pivot_table(index='state', values='income', aggfunc='sem')",
+    "df.pivot_table(index='state', values='income', aggfunc='skew')",
+    "df.pivot_table(index='state', values='income', aggfunc=['skew', 'prod'])",
 ]
 
 DEEP_EXPR = "df" + "[0]" * 26  # depth bomb (26 > MAX_DEPTH)
@@ -270,6 +289,55 @@ BLOCK_WITH_MSG = [
     (
         'df.groupby("z")["z"].filter(df.head(1).index, True, "out.csv")',
         r"first argument of 'filter'",
+    ),
+    # `pivot_table` forwards a string `aggfunc` to GroupBy.agg, where it is a
+    # method NAME that pandas resolves and calls -- without consulting
+    # WHITELISTED_DF_METHODS. `expanding` and `rolling` are in
+    # POTENTIALLY_DANGEROUS_DF_METHODS, i.e. off the allowlist on purpose.
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='expanding')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='plot')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='rolling')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    # A list is resolved element-wise, so one bad name is enough.
+    (
+        "df.pivot_table(index='state', values='income', aggfunc=['sum', 'expanding'])",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    # The positional spelling of the same argument (values, index, columns,
+    # aggfunc).
+    (
+        "df.pivot_table('income', 'state', None, 'expanding')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    # A string whose value the validator cannot see, taken from the data.
+    (
+        "df.pivot_table(index='state', values='income', aggfunc=df['income'].name)",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    # The container form is one level deep and non-empty. Neither of these
+    # could reach an unallowlisted name -- every leaf is still checked -- but
+    # `_aggfunc_ok` accepts only the shape it documents. pandas rejects both
+    # itself anyway ("unhashable type: 'list'", "No objects to concatenate");
+    # `aggfunc=[('sum',)]` it would actually have accepted.
+    (
+        "df.pivot_table(index='state', values='income', aggfunc=[['sum']])",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc=[('sum',)])",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc=[])",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
     ),
 ]
 
@@ -610,6 +678,283 @@ def test_no_accepted_filter_argument_is_a_string():
         "would hold even without the rule; the search space is wrong"
     )
     assert not offenders, f"accepted arguments that are strings: {offenders}"
+
+
+# ---------------------------------------------------------------------------
+# `pivot_table(aggfunc='<name>')` -- the same name-dispatch defect as above.
+#
+# `pivot_table` forwards `aggfunc` to GroupBy.agg, and a string there is a
+# method NAME that pandas resolves with getattr and calls, with no reference
+# to WHITELISTED_DF_METHODS. A string constant is data, so the
+# GHSA-jccq-v27v-rhjv argument check passes it. A string `aggfunc` (or a list
+# of them) is now restricted to an allowlist of reductions.
+# ---------------------------------------------------------------------------
+
+_PIVOT_AGGFUNC_EXPR = "df.pivot_table(index='name', values='age', aggfunc={!r})"
+_AGGFUNC_REFUSED = "aggfunc of 'pivot_table' must be one of the reductions"
+
+# The two groups `test_every_allowlisted_aggfunc_reduction_is_usable` pivots
+# on, and what each allowlisted reduction must produce for them. Worked out
+# WITHOUT pandas -- Python's `statistics` module and plain arithmetic -- so
+# that the test compares pandas against an independent answer rather than
+# against itself. `std`, `var` and `sem` are the sample (ddof=1) forms pandas
+# uses, and `skew` is the adjusted Fisher-Pearson G1 that `Series.skew`
+# computes:  n/((n-1)(n-2)) * sum((x-mean)^3) / s^3, with s the sample stdev.
+#
+# The two groups are chosen so that the expected PAIRS tell the reductions
+# apart -- otherwise the test would accept pandas computing the wrong one of
+# two. It is the PAIR that has to differ, not each group's value, so a
+# coincidence inside one group is harmless as long as the other breaks it.
+# Four values per group, none in sorted order, so `first` differs from `min`
+# and `max` and `last` from `max` and `median` (Alice's `last` and `max` are
+# both 31; Bob's are 30 and 42, which separates the pair). Alice's values
+# repeat one score, so `nunique` differs from `count`; Bob's include a zero,
+# so `all` differs from `any`, and `prod` from everything.
+#
+# Two pairs share a value. `count` and `size` differ only over a missing
+# value and there is none here, but the test separates them by container
+# type instead (`size` reduces to a Series, `count` to a DataFrame), which
+# costs nothing -- introducing a NaN would have made every other expected
+# value a NaN-skipping variant for the sake of one distinction. That leaves
+# `median` and `quantile`, which no fixture can separate: `quantile`'s
+# default q is 0.5, so the two names ask pandas for the same number.
+_ALICE_SCORES = [28, 31, 25, 31]
+_BOB_SCORES = [35, 42, 0, 30]
+_AGGFUNC_EXPECTED = {
+    "all": (True, False),
+    "any": (True, True),
+    "count": (4, 4),
+    "first": (28, 35),
+    "last": (31, 30),
+    "max": (31, 42),
+    "mean": (28.75, 26.75),
+    "median": (29.5, 32.5),
+    "min": (25, 0),
+    "nunique": (3, 4),
+    "prod": (672700, 0),
+    "quantile": (29.5, 32.5),
+    "sem": (1.4361406616345072, 9.25),
+    "size": (4, 4),
+    "skew": (-0.8545630383279713, -1.579254930606282),
+    "std": (2.8722813232690143, 18.5),
+    "sum": (115, 107),
+    "var": (8.25, 342.25),
+}
+
+
+def test_pandas_eval_refuses_pivot_table_aggfunc_method_name():
+    """TableChatAgent.pandas_eval must refuse a non-reduction aggfunc name."""
+    from types import SimpleNamespace
+
+    from langroid.agent.special.table_chat_agent import (
+        PandasEvalTool,
+        TableChatAgent,
+        TableChatAgentConfig,
+    )
+
+    agent = SimpleNamespace(
+        sent_expression=False,
+        df=_DF,
+        config=TableChatAgentConfig(data=_DF),
+    )
+    assert agent.config.full_eval is False, "test must exercise the default path"
+
+    result = TableChatAgent.pandas_eval(
+        agent, PandasEvalTool(expression=_PIVOT_AGGFUNC_EXPR.format("expanding"))
+    )
+
+    assert "UnsafeCommandError" in result, result
+    assert _AGGFUNC_REFUSED in result, result
+
+
+def test_pivot_table_aggfunc_name_is_really_dispatched_by_pandas():
+    """Counter-check: pandas resolves and CALLS the named method.
+
+    Without this, the refusals above would also pass against a pandas that
+    never treats `aggfunc` as a method name -- that is, they would prove
+    nothing about the defect. The validator is bypassed deliberately here (as
+    `full_eval=True` does) to show the dispatch is live.
+
+    A name pandas cannot resolve is rejected by pandas itself with "not a
+    valid function". `expanding` and `rolling`, both removed from the
+    allowlist on purpose (POTENTIALLY_DANGEROUS_DF_METHODS), get past that
+    point -- which is the whole claim -- and the two then differ in where
+    they fail, each way proving the call happened:
+
+    - `rolling` raises from *inside* the method, complaining about its own
+      missing `window` argument. It could only do that having been entered.
+    - `expanding` is entered and RETURNS, handing back an `Expanding`
+      windowing object; the failure comes afterwards, when `pivot_table`
+      tries to aggregate with that object. The name in the error is the
+      evidence -- pandas could only have built an `Expanding` by calling
+      `GroupBy.expanding()`.
+    """
+    unresolvable = _PIVOT_AGGFUNC_EXPR.format("no_such_method_xyz")
+    with pytest.raises(AttributeError, match="not a valid function"):
+        _eval_via_safe_globals(unresolvable)
+
+    # GroupBy.rolling() was entered and complained about its own missing
+    # `window` argument -- it could only do so having been called.
+    with pytest.raises(ValueError, match="window"):
+        _eval_via_safe_globals(_PIVOT_AGGFUNC_EXPR.format("rolling"))
+
+    # GroupBy.expanding() was entered too, but it RETURNED -- the failure
+    # here is pivot_table's, trying to aggregate with the Expanding object it
+    # got back. That object's name is the proof the method was called.
+    with pytest.raises(AttributeError) as exc:
+        _eval_via_safe_globals(_PIVOT_AGGFUNC_EXPR.format("expanding"))
+    assert "not a valid function" not in str(exc.value), str(exc.value)
+    assert "Expanding" in str(exc.value), str(exc.value)
+
+
+def test_every_allowlisted_aggfunc_reduction_is_usable():
+    """Each name on `_AGGFUNC_REDUCTIONS` must pass the validator AND work.
+
+    The allowlist is the whole mechanism, so a name on it that pandas cannot
+    actually use as an aggregation would be dead weight, and a name the
+    validator refuses would be an over-rejection of its own list. Both halves
+    are asserted here over every entry, so the list cannot drift from what
+    pandas 2.x dispatches -- in particular for the six reductions (`prod`,
+    `any`, `all`, `quantile`, `sem`, `skew`) added after the first review
+    flagged them as previously accepted expressions this change had started
+    refusing.
+
+    "Works" is asserted as *pandas computed THAT reduction*, by comparing
+    against `_AGGFUNC_EXPECTED` -- values worked out independently of pandas
+    (Python's `statistics` module and plain arithmetic over the two groups).
+    Checking only the result's type, index and non-emptiness would be too
+    weak: a `pivot_table` that ignored `aggfunc` entirely and always returned
+    the group means would satisfy all three.
+
+    Two shapes of the call are deliberate, and `_DF` -- which this file's
+    other aggfunc tests use -- has too few rows per group for the first:
+
+    - Four rows per group -- more than three, because `skew` is undefined
+      below three points and silently returns an empty frame rather than
+      raising, and the fourth buys the spread the pairs need to tell the
+      reductions apart (see `_AGGFUNC_EXPECTED`).
+    - `index=` only, no `values=`, because pandas itself breaks on
+      `pivot_table(values=..., aggfunc='size')` with `'Series' object has no
+      attribute 'columns'` -- a pandas quirk, not a sandbox refusal, and not
+      this rule's business. The validator accepts that spelling either way
+      (see SAFE).
+
+    Separating *ran* from *found*: the loop counts the names it checked and
+    asserts that count equals both the size of the allowlist and the size of
+    the expected-value table, so the test cannot pass by iterating over a
+    shrunken (or empty) allowlist, and a name added to the allowlist without
+    an expected value fails here rather than going unchecked. A closing
+    assertion pins that the fixture still tells the reductions apart, since
+    an assertion against a pair two reductions share proves little.
+    """
+    assert _AGGFUNC_EXPECTED.keys() == _AGGFUNC_REDUCTIONS, (
+        "the expected-value table and the allowlist have diverged: "
+        f"only in allowlist={_AGGFUNC_REDUCTIONS - _AGGFUNC_EXPECTED.keys()}, "
+        f"only in table={_AGGFUNC_EXPECTED.keys() - _AGGFUNC_REDUCTIONS}"
+    )
+
+    frame = pd.DataFrame(
+        {
+            "name": ["Alice"] * len(_ALICE_SCORES) + ["Bob"] * len(_BOB_SCORES),
+            "score": _ALICE_SCORES + _BOB_SCORES,
+        }
+    )
+    expr_form = "df.pivot_table(index='name', aggfunc={!r})"
+    checked = 0
+    for name in sorted(_AGGFUNC_REDUCTIONS):
+        expr = expr_form.format(name)
+        # The validator admits it...
+        sanitize_command(expr)
+        # ...and pandas really aggregates with it.
+        result = eval(
+            compile(expr, "<test>", "eval"),
+            safe_eval_globals({"df": frame}),
+            {},
+        )
+        # `size` reduces the frame to a Series; every other name to a
+        # one-column DataFrame. Asserting WHICH is what separates `count`
+        # from `size`, whose values are both (4, 4) -- without it the two
+        # could be swapped for each other and still pass.
+        want_type = pd.Series if name == "size" else pd.DataFrame
+        assert isinstance(result, want_type), (
+            f"aggfunc={name!r} should reduce to a {want_type.__name__}; "
+            f"got {type(result).__name__}"
+        )
+        assert list(result.index) == [
+            "Alice",
+            "Bob",
+        ], f"aggfunc={name!r} did not aggregate per group: {result!r}"
+        assert not result.empty, f"aggfunc={name!r} produced no values"
+
+        values = result if isinstance(result, pd.Series) else result["score"]
+        expected = _AGGFUNC_EXPECTED[name]
+        # zip() would silently skip a group if the tuple were short.
+        assert len(expected) == 2, f"aggfunc={name!r} expects a (Alice, Bob) pair"
+        for group, want in zip(("Alice", "Bob"), expected):
+            got = values[group]
+            assert got == pytest.approx(want), (
+                f"aggfunc={name!r} did not compute that reduction for {group}: "
+                f"expected {want!r}, got {got!r}"
+            )
+        checked += 1
+
+    assert checked == len(_AGGFUNC_REDUCTIONS) == len(_AGGFUNC_EXPECTED), (
+        f"checked {checked} names, allowlist has {len(_AGGFUNC_REDUCTIONS)}, "
+        f"expected-value table has {len(_AGGFUNC_EXPECTED)}"
+    )
+
+    # The comparison above is only as sharp as the fixture: two reductions
+    # with the same expected pair could be swapped for each other and still
+    # pass. `count` and `size` share the pair (4, 4) but are separated by the
+    # container-type assertion in the loop, so the only pair this fixture
+    # genuinely cannot tell apart is `median`/`quantile` -- and that one is
+    # not a weakness of the data: `quantile`'s default q is 0.5, so the two
+    # names ask pandas for the same number. A fixture change that blunts the
+    # data and collides more of them must fail here rather than quietly
+    # weaken every value assertion in the loop.
+    collisions = {
+        frozenset((a, b))
+        for a, b in itertools.combinations(sorted(_AGGFUNC_EXPECTED), 2)
+        if _AGGFUNC_EXPECTED[a] == _AGGFUNC_EXPECTED[b]
+    }
+    assert collisions == {
+        frozenset(("median", "quantile")),
+        frozenset(("count", "size")),
+    }, (
+        "fixture no longer tells the reductions apart: "
+        f"{sorted(map(sorted, collisions))}"
+    )
+
+
+def test_pivot_table_built_aggfunc_list_is_refused():
+    """A BUILT list of reduction names is refused, deliberately.
+
+    `aggfunc=['sum'] + ['mean']` names only allowlisted reductions and worked
+    before this rule, so this is a real over-rejection -- recorded here as
+    accepted rather than left to be rediscovered. `_aggfunc_ok` takes literal
+    lists and tuples only: deciding what a BinOp evaluates to would mean
+    evaluating it, which is the one thing the validator must not do. The
+    refusal names the reductions it accepts, so the literal spelling
+    (pinned in SAFE) is a one-step rewrite.
+    """
+    with pytest.raises(UnsafeCommandError, match=_AGGFUNC_REFUSED):
+        sanitize_command("df.pivot_table(index='name', aggfunc=['sum'] + ['mean'])")
+    # The literal spelling of the same thing is accepted.
+    sanitize_command("df.pivot_table(index='name', aggfunc=['sum', 'mean'])")
+
+
+def test_pivot_table_callable_aggfunc_unchanged():
+    """A callable `aggfunc` keeps the error it had before this change.
+
+    `aggfunc=df.eval` is a callable reference, refused by the
+    GHSA-jccq-v27v-rhjv argument check, which runs first; the new reduction
+    allowlist must not take over its message. `aggfunc=len` stays an
+    unexpected variable.
+    """
+    with pytest.raises(UnsafeCommandError, match=r"must be a literal"):
+        sanitize_command("df.pivot_table(index='name', aggfunc=df.eval)")
+    with pytest.raises(UnsafeCommandError, match=r"unexpected variable 'len'"):
+        sanitize_command("df.pivot_table(index='name', aggfunc=len)")
 
 
 # ---------------------------------------------------------------------------
