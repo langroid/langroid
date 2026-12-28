@@ -622,6 +622,38 @@ def _aggfunc_ok(node: ast.AST) -> bool:
     return False
 
 
+# The values ``fill_method`` of ``pct_change`` may take: the fill methods pandas
+# documents, and ``None`` (no filling). See :func:`_fill_method_ok`.
+_PCT_CHANGE_FILL_METHODS = {None, "backfill", "bfill", "ffill", "pad"}
+
+# Position of ``fill_method`` in ``pct_change(periods, fill_method, ...)``, the
+# same on a DataFrame, a Series and a grouped object.
+_PCT_CHANGE_FILL_METHOD_POS = 1
+
+
+def _fill_method_ok(node: ast.AST) -> bool:
+    """Return True if *node* is an acceptable ``fill_method`` of ``pct_change``.
+
+    ``GroupBy.pct_change`` runs ``getattr(self, fill_method)(limit=limit)``, so
+    a string there is a method NAME that pandas calls without reference to
+    :data:`WHITELISTED_DF_METHODS` -- the same defect as in ``GroupBy.filter``
+    (:func:`_filter_arg_ok`) and ``pivot_table`` (:func:`_aggfunc_ok`).
+
+    Only a literal is accepted: a computed value, such as one read from the
+    data, could be any string. The validator does not know the receiver's type,
+    so the rule also covers ``DataFrame.pct_change``, which accepts no other
+    values anyway.
+
+    Args:
+        node: The AST node of the ``fill_method`` argument, by keyword or in
+            position :data:`_PCT_CHANGE_FILL_METHOD_POS`.
+
+    Returns:
+        True if the node is a literal in :data:`_PCT_CHANGE_FILL_METHODS`.
+    """
+    return isinstance(node, ast.Constant) and node.value in _PCT_CHANGE_FILL_METHODS
+
+
 class CommandValidator(ast.NodeVisitor):
     """AST walker that enforces the security policy."""
 
@@ -782,6 +814,18 @@ class CommandValidator(ast.NodeVisitor):
                     "aggfunc of 'pivot_table' must be one of the reductions "
                     + ", ".join(sorted(_AGGFUNC_REDUCTIONS))
                     + ", or a list of them"
+                )
+
+        # ``pct_change``'s ``fill_method`` is likewise a method *name* on a
+        # grouped object. See :func:`_fill_method_ok`.
+        if method == "pct_change":
+            fills = [kw.value for kw in node.keywords if kw.arg == "fill_method"]
+            if len(node.args) > _PCT_CHANGE_FILL_METHOD_POS:
+                fills.append(node.args[_PCT_CHANGE_FILL_METHOD_POS])
+            if not all(_fill_method_ok(f) for f in fills):
+                raise UnsafeCommandError(
+                    "fill_method of 'pct_change' must be None or one of "
+                    + ", ".join(sorted(m for m in _PCT_CHANGE_FILL_METHODS if m))
                 )
 
     # Names
