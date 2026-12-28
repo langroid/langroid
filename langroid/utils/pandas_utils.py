@@ -595,6 +595,16 @@ def _aggfunc_ok(node: ast.AST) -> bool:
     first and reports its own message, and a bare name such as ``aggfunc=len``
     by :meth:`CommandValidator.visit_Name`.
 
+    The container form is exactly one level deep and must not be empty. A
+    nested container is refused even where pandas would tolerate it
+    (``aggfunc=[('sum',)]`` happens to work, since a tuple is hashable and
+    pandas uses it as a column key before resolving the name inside), as is
+    ``aggfunc=[]``, which pandas rejects itself with "No objects to
+    concatenate". Neither is a way to reach an unallowlisted name -- every
+    leaf would still have to be one of :data:`_AGGFUNC_REDUCTIONS` -- but
+    accepting shapes this function does not describe is how the next gap gets
+    missed, so the check is kept to the contract in the paragraph above.
+
     Args:
         node: The AST node of the ``aggfunc`` argument, by keyword or in
             position :data:`_PIVOT_TABLE_AGGFUNC_POS`.
@@ -605,7 +615,10 @@ def _aggfunc_ok(node: ast.AST) -> bool:
     if isinstance(node, ast.Constant):
         return node.value in _AGGFUNC_REDUCTIONS
     if isinstance(node, (ast.Tuple, ast.List)):
-        return all(_aggfunc_ok(elt) for elt in node.elts)
+        return len(node.elts) > 0 and all(
+            isinstance(elt, ast.Constant) and elt.value in _AGGFUNC_REDUCTIONS
+            for elt in node.elts
+        )
     return False
 
 

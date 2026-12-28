@@ -322,6 +322,23 @@ BLOCK_WITH_MSG = [
         "df.pivot_table(index='state', values='income', aggfunc=df['income'].name)",
         r"aggfunc of 'pivot_table' must be one of the reductions",
     ),
+    # The container form is one level deep and non-empty. Neither of these
+    # could reach an unallowlisted name -- every leaf is still checked -- but
+    # `_aggfunc_ok` accepts only the shape it documents. pandas rejects both
+    # itself anyway ("unhashable type: 'list'", "No objects to concatenate");
+    # `aggfunc=[('sum',)]` it would actually have accepted.
+    (
+        "df.pivot_table(index='state', values='income', aggfunc=[['sum']])",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc=[('sum',)])",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc=[])",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
 ]
 
 
