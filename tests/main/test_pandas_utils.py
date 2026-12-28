@@ -691,12 +691,13 @@ _AGGFUNC_REFUSED = "aggfunc of 'pivot_table' must be one of the reductions"
 # Alice's, so `nunique` differs from `count`; a zero in Bob's, so `all`
 # differs from `any` (and `prod` from everything).
 #
-# Exactly two pairs remain indistinguishable, both of them necessarily so:
-# `median` and `quantile`, since `quantile`'s default q is 0.5, which IS the
-# median; and `count` and `size`, which differ only in whether they count a
-# missing value, and there is none here. Introducing a NaN to separate those
-# two would make every other expected value a NaN-skipping variant for the
-# sake of one distinction, so they are left equal knowingly.
+# Two pairs share a value. `count` and `size` differ only over a missing
+# value and there is none here, but the test separates them by container
+# type instead (`size` reduces to a Series, `count` to a DataFrame), which
+# costs nothing -- introducing a NaN would have made every other expected
+# value a NaN-skipping variant for the sake of one distinction. That leaves
+# `median` and `quantile`, which no fixture can separate: `quantile`'s
+# default q is 0.5, so the two names ask pandas for the same number.
 _ALICE_SCORES = [28, 31, 25, 31]
 _BOB_SCORES = [35, 42, 0, 30]
 _AGGFUNC_EXPECTED = {
@@ -805,7 +806,8 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
     weak: a `pivot_table` that ignored `aggfunc` entirely and always returned
     the group means would satisfy all three.
 
-    Two shapes of the call are deliberate, and `_DF` fits neither:
+    Two shapes of the call are deliberate, and `_DF` -- which this file's
+    other aggfunc tests use -- has too few rows per group for the first:
 
     - Four rows per group -- more than three, because `skew` is undefined
       below three points and silently returns an empty frame rather than
@@ -849,16 +851,21 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
             safe_eval_globals({"df": frame}),
             {},
         )
-        assert isinstance(
-            result, (pd.DataFrame, pd.Series)
-        ), f"aggfunc={name!r} did not aggregate; got {type(result).__name__}"
+        # `size` reduces the frame to a Series; every other name to a
+        # one-column DataFrame. Asserting WHICH is what separates `count`
+        # from `size`, whose values are both (4, 4) -- without it the two
+        # could be swapped for each other and still pass.
+        want_type = pd.Series if name == "size" else pd.DataFrame
+        assert isinstance(result, want_type), (
+            f"aggfunc={name!r} should reduce to a {want_type.__name__}; "
+            f"got {type(result).__name__}"
+        )
         assert list(result.index) == [
             "Alice",
             "Bob",
         ], f"aggfunc={name!r} did not aggregate per group: {result!r}"
         assert not result.empty, f"aggfunc={name!r} produced no values"
 
-        # `size` reduces to a Series; every other name to a one-column frame.
         values = result if isinstance(result, pd.Series) else result["score"]
         expected = _AGGFUNC_EXPECTED[name]
         # zip() would silently skip a group if the tuple were short.
@@ -878,10 +885,13 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
 
     # The comparison above is only as sharp as the fixture: two reductions
     # with the same expected pair could be swapped for each other and still
-    # pass. Exactly two such pairs are tolerated, both inherent (see the
-    # comment on _AGGFUNC_EXPECTED); a fixture change that blunts the data
-    # and collides more of them must fail here rather than quietly weaken
-    # every assertion in the loop.
+    # pass. `count` and `size` share the pair (4, 4) but are separated by the
+    # container-type assertion in the loop, so the only pair this fixture
+    # genuinely cannot tell apart is `median`/`quantile` -- and that one is
+    # not a weakness of the data: `quantile`'s default q is 0.5, so the two
+    # names ask pandas for the same number. A fixture change that blunts the
+    # data and collides more of them must fail here rather than quietly
+    # weaken every value assertion in the loop.
     collisions = {
         frozenset((a, b))
         for a, b in itertools.combinations(sorted(_AGGFUNC_EXPECTED), 2)
