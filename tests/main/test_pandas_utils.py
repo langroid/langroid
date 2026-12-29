@@ -95,6 +95,14 @@ SAFE = [
     "df.pivot_table(index='state', values='income', aggfunc='sem')",
     "df.pivot_table(index='state', values='income', aggfunc='skew')",
     "df.pivot_table(index='state', values='income', aggfunc=['skew', 'prod'])",
+    # idxmax, idxmin and ohlc, added for the same reason from the 16 names a
+    # later review found this rule had started refusing. The other 13 stay
+    # refused (see BLOCK_WITH_MSG and `_AGGFUNC_REDUCTIONS`).
+    "df.pivot_table(index='state', values='income', aggfunc='idxmax')",
+    "df.pivot_table(index='state', values='income', aggfunc='idxmin')",
+    "df.pivot_table(index='state', aggfunc='ohlc')",
+    "df.pivot_table('income', 'state', None, 'idxmax')",
+    "df.pivot_table(index='state', values='income', aggfunc=['idxmax', 'idxmin'])",
 ]
 
 DEEP_EXPR = "df" + "[0]" * 26  # depth bomb (26 > MAX_DEPTH)
@@ -304,6 +312,36 @@ BLOCK_WITH_MSG = [
     ),
     (
         "df.pivot_table(index='state', values='income', aggfunc='rolling')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    # The 13 of the 16 previously-accepted names that stay refused: each
+    # resolves to a method that is NOT a reduction AND takes arguments. The
+    # seven transforms (one row per INPUT row, so no aggregation at all) are
+    # the clearest of them; `describe`, `corr`, `cov` and `value_counts` are
+    # the rest. Pinning a representative of each kind keeps the boundary from
+    # drifting silently when the allowlist is next widened.
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='cumsum')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='head')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='shift')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='describe')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='corr')",
+        r"aggfunc of 'pivot_table' must be one of the reductions",
+    ),
+    (
+        "df.pivot_table(index='state', values='income', aggfunc='value_counts')",
         r"aggfunc of 'pivot_table' must be one of the reductions",
     ),
     # A list is resolved element-wise, so one bad name is enough.
@@ -725,6 +763,13 @@ _AGGFUNC_EXPECTED = {
     "any": (True, True),
     "count": (4, 4),
     "first": (28, 35),
+    # `idxmax`/`idxmin` reduce to the LABEL of the winning row in `frame`'s
+    # default 0..7 index, not to a score. Alice is rows 0-3 [28, 31, 25, 31],
+    # so her max is at 1 (the FIRST of the two 31s, which is also what tells
+    # `idxmax` from a hypothetical last-max) and her min at 2; Bob is rows 4-7
+    # [35, 42, 0, 30], so 5 and 6.
+    "idxmax": (1, 5),
+    "idxmin": (2, 6),
     "last": (31, 30),
     "max": (31, 42),
     "mean": (28.75, 26.75),
@@ -739,6 +784,21 @@ _AGGFUNC_EXPECTED = {
     "std": (2.8722813232690143, 18.5),
     "sum": (115, 107),
     "var": (8.25, 342.25),
+}
+
+# `ohlc` is the one allowlisted name that does not reduce to a scalar: it
+# returns open/high/low/close per group, under a two-level column index. It
+# earns its place by taking no arguments at all, so it gets its own expected
+# table rather than a scalar pair -- and `(Alice, Bob)` per field, read off
+# the fixture by hand like the pairs above: Alice's scores arrive 28, 31, 25,
+# 31 (so open 28, close 31) and Bob's 35, 42, 0, 30 (open 35, close 30).
+_AGGFUNC_EXPECTED_COLUMNS = {
+    "ohlc": {
+        "open": (28, 35),
+        "high": (31, 42),
+        "low": (25, 0),
+        "close": (31, 30),
+    },
 }
 
 
@@ -847,10 +907,17 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
     assertion pins that the fixture still tells the reductions apart, since
     an assertion against a pair two reductions share proves little.
     """
-    assert _AGGFUNC_EXPECTED.keys() == _AGGFUNC_REDUCTIONS, (
-        "the expected-value table and the allowlist have diverged: "
-        f"only in allowlist={_AGGFUNC_REDUCTIONS - _AGGFUNC_EXPECTED.keys()}, "
-        f"only in table={_AGGFUNC_EXPECTED.keys() - _AGGFUNC_REDUCTIONS}"
+    expected_names = _AGGFUNC_EXPECTED.keys() | _AGGFUNC_EXPECTED_COLUMNS.keys()
+    assert expected_names == _AGGFUNC_REDUCTIONS, (
+        "the expected-value tables and the allowlist have diverged: "
+        f"only in allowlist={_AGGFUNC_REDUCTIONS - expected_names}, "
+        f"only in tables={expected_names - _AGGFUNC_REDUCTIONS}"
+    )
+    # A name in both tables would be checked twice and make `checked` agree
+    # with the totals below while leaving some other name unchecked.
+    assert not (_AGGFUNC_EXPECTED.keys() & _AGGFUNC_EXPECTED_COLUMNS.keys()), (
+        "a name is in both expected-value tables: "
+        f"{sorted(_AGGFUNC_EXPECTED.keys() & _AGGFUNC_EXPECTED_COLUMNS.keys())}"
     )
 
     frame = pd.DataFrame(
@@ -871,6 +938,33 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
             safe_eval_globals({"df": frame}),
             {},
         )
+        if name in _AGGFUNC_EXPECTED_COLUMNS:
+            # `ohlc`: one row per group, four named columns in it. Checked
+            # here rather than below because there is no single value to
+            # compare -- and all four fields are asserted, so a pandas that
+            # returned the same number four times would fail.
+            assert isinstance(result, pd.DataFrame), (
+                f"aggfunc={name!r} should aggregate to a DataFrame; "
+                f"got {type(result).__name__}"
+            )
+            assert list(result.index) == [
+                "Alice",
+                "Bob",
+            ], f"aggfunc={name!r} did not aggregate per group: {result!r}"
+            fields = _AGGFUNC_EXPECTED_COLUMNS[name]
+            for field, (alice, bob) in fields.items():
+                column = result[("score", field)]
+                assert column["Alice"] == pytest.approx(alice), (
+                    f"aggfunc={name!r} field {field!r} for Alice: "
+                    f"expected {alice!r}, got {column['Alice']!r}"
+                )
+                assert column["Bob"] == pytest.approx(bob), (
+                    f"aggfunc={name!r} field {field!r} for Bob: "
+                    f"expected {bob!r}, got {column['Bob']!r}"
+                )
+            checked += 1
+            continue
+
         # `size` reduces the frame to a Series; every other name to a
         # one-column DataFrame. Asserting WHICH is what separates `count`
         # from `size`, whose values are both (4, 4) -- without it the two
@@ -898,9 +992,10 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
             )
         checked += 1
 
-    assert checked == len(_AGGFUNC_REDUCTIONS) == len(_AGGFUNC_EXPECTED), (
+    n_expected = len(_AGGFUNC_EXPECTED) + len(_AGGFUNC_EXPECTED_COLUMNS)
+    assert checked == len(_AGGFUNC_REDUCTIONS) == n_expected, (
         f"checked {checked} names, allowlist has {len(_AGGFUNC_REDUCTIONS)}, "
-        f"expected-value table has {len(_AGGFUNC_EXPECTED)}"
+        f"expected-value tables have {n_expected}"
     )
 
     # The comparison above is only as sharp as the fixture: two reductions
