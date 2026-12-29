@@ -129,6 +129,43 @@ def test_clear_history_keeps_unrelated_pending_call() -> None:
     assert list(agent.oai_tool_id2call) == ["call_other"]
 
 
+def test_clear_history_does_not_evict_the_wrong_call_silently() -> None:
+    """The failure mode that raises nothing: the WRONG call is evicted.
+
+    `test_clear_history_keeps_unrelated_pending_call` puts the survivor
+    *before* the dropped pair, so the old pop-by-index code died with
+    `IndexError` there. Put two unrelated calls *after* the pair instead and
+    the old code raises nothing at all: `pop(0)` removes `call_0`, `pop(1)`
+    then removes `extra_a` -- and `call_1` survives as a phantom pending
+    call. Only a post-condition on the surviving ids catches that.
+    """
+    agent = _make_agent(2)
+    agent.llm_response("give me numbers")
+
+    extras = [
+        OpenAIToolCall(
+            id=f"extra_{suffix}",
+            function=LLMFunctionCall(name="num_tool", arguments={"number": n}),
+        )
+        for suffix, n in (("a", 101), ("b", 102))
+    ]
+    for extra in extras:
+        agent.oai_tool_calls.append(extra)
+        agent.oai_tool_id2call[extra.id or ""] = extra
+
+    assert [t.id for t in agent.oai_tool_calls] == [
+        "call_0",
+        "call_1",
+        "extra_a",
+        "extra_b",
+    ]
+
+    agent.clear_history(0)
+
+    assert [t.id for t in agent.oai_tool_calls] == ["extra_a", "extra_b"]
+    assert sorted(agent.oai_tool_id2call) == ["extra_a", "extra_b"]
+
+
 def test_llm_response_forget_with_parallel_tool_calls() -> None:
     """`llm_response_forget` (used by DocChatAgent/SQLChatAgent) does not crash."""
     agent = _make_agent(2)
