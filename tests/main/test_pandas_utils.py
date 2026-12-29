@@ -952,6 +952,21 @@ def test_every_allowlisted_aggfunc_reduction_is_usable():
                 "Bob",
             ], f"aggfunc={name!r} did not aggregate per group: {result!r}"
             fields = _AGGFUNC_EXPECTED_COLUMNS[name]
+            # Ran-vs-found for the fields, the counterpart of the pair-length
+            # assertion in the scalar branch below: the loop covers whatever
+            # the dict happens to hold, so without this a dropped (or
+            # duplicated, or emptied) entry would leave a field unchecked
+            # while `checked += 1` still reported the name covered.
+            got_fields = {
+                field
+                for column, field in result.columns
+                if column == "score"  # the frame's only value column
+            }
+            assert set(fields) == got_fields, (
+                f"aggfunc={name!r} expected-value table does not match the "
+                f"fields pandas returned: table={sorted(fields)}, "
+                f"pandas={sorted(got_fields)}"
+            )
             for field, (alice, bob) in fields.items():
                 column = result[("score", field)]
                 assert column["Alice"] == pytest.approx(alice), (
