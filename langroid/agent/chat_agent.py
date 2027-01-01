@@ -449,7 +449,6 @@ class ChatAgent(Agent):
         return msgs
 
     def _drop_msg_update_tool_calls(self, msg: LLMMessage) -> None:
-        id2idx = {t.id: i for i, t in enumerate(self.oai_tool_calls)}
         if msg.role == Role.TOOL:
             # dropping tool result, so ADD the corresponding tool-call back
             # to the list of pending calls!
@@ -457,11 +456,21 @@ class ChatAgent(Agent):
             if id in self.oai_tool_id2call:
                 self.oai_tool_calls.append(self.oai_tool_id2call[id])
         elif msg.tool_calls is not None:
-            # dropping a msg with tool-calls, so DROP these from pending list
-            # as well as from id -> call map
+            # Dropping a msg with tool-calls, so DROP these from the pending
+            # list as well as from the id -> call map.
+            #
+            # Remove by id, NOT by an index computed up-front: each pop shifts
+            # every later index by one, so with the parallel tool-calls OpenAI
+            # emits by default, `pop` either raises IndexError (2 calls) or
+            # silently evicts the wrong call (3+ calls). Rebuilding the list in
+            # one step also keeps this atomic: the old loop could leave
+            # `oai_tool_calls` and `oai_tool_id2call` half-updated when it
+            # raised.
+            dropped_ids = {tool_call.id for tool_call in msg.tool_calls}
+            self.oai_tool_calls = [
+                t for t in self.oai_tool_calls if t.id not in dropped_ids
+            ]
             for tool_call in msg.tool_calls:
-                if tool_call.id in id2idx:
-                    self.oai_tool_calls.pop(id2idx[tool_call.id])
                 if tool_call.id in self.oai_tool_id2call:
                     del self.oai_tool_id2call[tool_call.id]
 
