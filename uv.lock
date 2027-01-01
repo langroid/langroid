@@ -3666,7 +3666,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/0e/72/a3add0e4eec4eb9e2
 
 [[package]]
 name = "langroid"
-version = "0.71.5"
+version = "0.71.12"
 source = { editable = "." }
 dependencies = [
     { name = "adb-cloud-connector" },
@@ -8433,7 +8433,7 @@ wheels = [
 
 [[package]]
 name = "python-arango"
-version = "8.3.3"
+version = "8.3.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "packaging" },
@@ -8442,9 +8442,9 @@ dependencies = [
     { name = "requests-toolbelt" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7f/c6/482b66f5acede5556ebc3723fc15b386b1d3bb119bc37e275e46b9735fad/python_arango-8.3.3.tar.gz", hash = "sha256:399df2edb2f52d50ec41c9115ac20b46550a4808edf76450d77cdf36efeb0cf2", size = 155272, upload-time = "2026-06-01T11:18:39.92Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b8/a7/c56317c75cda9882c0618770e0b0e28b4dc063c6937f709b311a613440a0/python_arango-8.3.4.tar.gz", hash = "sha256:fc6355d7cbe7997ee035a6742cc1116bffac8dea9f47fbbaac994a715ce024f6", size = 156916, upload-time = "2026-08-25T06:32:48.943Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/33/b0/99c4e9ddaa192dab822718fbc5ef558d240fee7bf576142b19a6ba207937/python_arango-8.3.3-py3-none-any.whl", hash = "sha256:c09bc68a9a331a772d6e4fdcbf16a5ef64c3038f90833e834492da6041463408", size = 116346, upload-time = "2026-06-01T11:18:38.684Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/89/c6a27c8b79326610ecdce73f9bd6eabed7cec6da6adbc6807c8673403666/python_arango-8.3.4-py3-none-any.whl", hash = "sha256:ab1666e0cbb02a1738f3bf1050a56463f34e0ffe8b438a34a2824d427e9d621b", size = 116684, upload-time = "2026-08-25T06:32:47.878Z" },
 ]
 
 [[package]]
