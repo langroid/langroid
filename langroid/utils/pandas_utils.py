@@ -530,17 +530,58 @@ def _filter_arg_ok(node: ast.AST) -> bool:
 # working expressions rather than closing anything.
 # ``test_every_allowlisted_aggfunc_reduction_is_usable`` pins both halves of
 # that claim -- each name validates, and each really aggregates.
+#
+# ``idxmax``, ``idxmin`` and ``ohlc`` were added for the same reason, from the
+# 16 names a review found this rule had started refusing although pandas does
+# dispatch each as an aggregation. The other 13 OF THOSE 16 are deliberately
+# left off, because each resolves to a method that is NOT a reduction and
+# takes arguments, so what a caller got would be shaped by whatever pandas'
+# defaults for those arguments happen to be:
+#
+#   - ``cumsum``, ``cumprod``, ``rank``, ``ffill``, ``bfill``, ``head``,
+#     ``tail`` are transforms -- they return a row per INPUT row, not per
+#     group (verified against pandas 2.3.3: a 4-row, 2-group frame comes back
+#     with 4 rows), so they do not aggregate at all;
+#   - ``diff`` and ``shift`` are transforms too, differing only in what
+#     ``pivot_table`` then does with the result;
+#   - ``describe`` returns eight statistics per group; ``corr`` and ``cov``
+#     return a per-group correlation/covariance (a MATRIX once there is more
+#     than one value column), and on `DataFrameGroupBy` -- which is what
+#     ``pivot_table`` dispatches on -- both take only defaulted arguments,
+#     unlike the `SeriesGroupBy` spelling where ``other`` is required;
+#   - ``value_counts`` raises inside pandas in the ``values=`` spelling
+#     (``'Series' object has no attribute 'columns'``).
+#
+# That list is the complement WITHIN those 16 names, NOT the whole refused
+# set. Sweeping every public `DataFrameGroupBy` attribute through
+# ``pivot_table`` on pandas 2.3.3 turns up more names that dispatch and stay
+# refused -- ``cummax``, ``cummin``, ``cumcount``, ``ngroup``, ``pct_change``,
+# ``sample`` (nondeterministic) and the deprecated ``dtypes`` property, which
+# takes no arguments at all and so is refused on the "not a reduction" half
+# alone. None of them was in the 16, so none was in scope for this widening;
+# anyone widening the list again should re-run that sweep rather than read
+# the 13 above as exhaustive.
+#
+# ``ohlc`` is the one addition that is not a scalar reduction: it returns
+# open/high/low/close per group. It qualifies because it takes NO arguments,
+# so there is nothing for a caller to steer. Like ``size`` it is a
+# GroupBy-only method and so is not in :data:`WHITELISTED_DF_METHODS` (there
+# is no ``DataFrame.ohlc``); it is in no other list either, and in particular
+# not in :data:`POTENTIALLY_DANGEROUS_DF_METHODS`.
 _AGGFUNC_REDUCTIONS = {
     "all",
     "any",
     "count",
     "first",
+    "idxmax",
+    "idxmin",
     "last",
     "max",
     "mean",
     "median",
     "min",
     "nunique",
+    "ohlc",
     "prod",
     "quantile",
     "sem",
