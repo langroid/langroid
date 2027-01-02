@@ -7,10 +7,9 @@ against a SQLite engine:
 
 - the declared `sqlglot` lower bound in `pyproject.toml` is high enough that
   every `sqlglot_exp.<Name>` the validator references actually exists
-  (`Alter` replaced `AlterTable` in sqlglot 25.11.0, so the old `>=23.0.0`
-  floor permitted a sqlglot in which `_validate_query` raises
-  AttributeError the first time it is called -- the declared floor is higher
-  still, 25.21.0, for the reason set out at `MIN_SQLGLOT` below); and
+  (`IfBlock` is the newest such name and arrived only in sqlglot 29.0.0, so
+  a lower floor permits a sqlglot in which `_validate_query` raises
+  AttributeError the first time it is called -- see `MIN_SQLGLOT` below); and
 - a MariaDB engine's SQLAlchemy dialect name is translated to a dialect
   sqlglot knows, since sqlglot has no `mariadb` dialect.
 
@@ -42,27 +41,40 @@ from langroid.agent.special.sql.sql_chat_agent import SQLChatAgent, SQLChatAgent
 
 Base = declarative_base()
 
-# The empirically determined floor, measured two ways, because the two answers
-# differ:
+# The empirically determined floor: the OLDEST sqlglot on which the whole SQL
+# security suite (tests/main/sql_chat/test_sql_chat_security.py) passes. Both
+# ways of measuring it give the same answer now, 29.0.0:
 #
-# - 25.11.0 is where `_validate_query` stops CRASHING. `sqlglot_exp.Alter`
-#   (which it references) does not exist before then, where it replaced
-#   `AlterTable`, so the old `>=23.0.0` bound could resolve a sqlglot in which
-#   the first call raises AttributeError -- which `run_query` does not catch,
-#   so every query raises out of the tool handler.
-# - 25.21.0 is where it WORKS. From 25.11.0 to 25.20.0 sqlglot cannot parse
-#   `MERGE ... RETURNING` inside a CTE, so
-#   `test_nested_write_kinds_across_dialects` is red across that whole range
-#   and such a query is over-rejected. That is not a hole -- `sqlglot.parse` is
-#   wrapped and a ParseError fails closed -- but declaring as the minimum a
-#   version at which the security suite is red, and which CI never installs,
-#   would be declaring something untrue.
+# - 29.0.0 is where `_validate_query` stops CRASHING. `_nested_write_kinds`
+#   references `sqlglot_exp.IfBlock` (added for GHSA-5v53-fvqf-3gq2, which
+#   counts a T-SQL `IF ... BEGIN ... END` nested below a SELECT as a COMMAND),
+#   and that class does not exist before sqlglot 29.0.0. Below it the first
+#   call raises AttributeError -- which `run_query` does not catch, so every
+#   query raises out of the tool handler.
+# - 29.0.0 is also where it WORKS: the security suite is `265 passed` at
+#   29.0.0 and at every version measured above it, and red at every version
+#   measured below it. At 28.10.1, the last release below the floor, all 109
+#   failures are that missing `IfBlock`; 25.21.0 adds 4 more, where sqlglot
+#   cannot yet parse the T-SQL `PARSE(...)` the requoting tests use.
 #
-# The floor is therefore the second number. Maintained by hand: both tests
-# below check name existence against the INSTALLED sqlglot, so neither can
-# catch this constant being wrong. Closing that needs a CI job that installs
-# the floor version.
-MIN_SQLGLOT: Version = Version("25.21.0")
+# Measured by installing each candidate into this repo's venv and running
+# test_sql_chat_security.py on it, bisecting 25.21.0 (red) .. 30.13.0 (green):
+#
+#     25.21.0   113 failed, 152 passed
+#     27.3.1    109 failed, 156 passed
+#     28.0.0    109 failed, 156 passed
+#     28.7.0    109 failed, 156 passed
+#     28.10.1   109 failed, 156 passed   <- last red
+#     29.0.0    265 passed               <- floor
+#     29.0.1    265 passed
+#     30.0.3    265 passed
+#     30.1.0    265 passed
+#     30.13.0   265 passed               (the version uv.lock resolves)
+#
+# Maintained by hand: both tests below check name existence against the
+# INSTALLED sqlglot, so neither can catch this constant being wrong. Closing
+# that needs a CI job that installs the floor version.
+MIN_SQLGLOT: Version = Version("29.0.0")
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[3]
 
@@ -100,13 +112,13 @@ def _version(version: str) -> Version:
 
     ``packaging`` is used rather than a hand-rolled numeric split because a
     split that merely truncates at the first non-numeric component makes a
-    pre-release compare EQUAL to the release it names: ``25.21.0.dev0``
-    would satisfy a ``>=25.21.0`` floor it is actually below. sqlglot does
+    pre-release compare EQUAL to the release it names: ``29.0.0.dev0``
+    would satisfy a ``>=29.0.0`` floor it is actually below. sqlglot does
     publish ``...dev0`` releases, and ``packaging`` orders them correctly.
     It is a pytest dependency, so it is always present where tests run.
 
     Args:
-        version: A PEP 440 version, e.g. ``"25.21.0"`` or ``"26.0.0.dev0"``.
+        version: A PEP 440 version, e.g. ``"29.0.0"`` or ``"30.0.0.dev0"``.
 
     Returns:
         The parsed version.
@@ -142,10 +154,9 @@ def test_every_declared_sqlglot_floor_is_high_enough() -> None:
     for floor in floors:
         assert _version(floor) >= MIN_SQLGLOT, (
             f"declared sqlglot floor {floor} is below {MIN_SQLGLOT}: "
-            f"`sqlglot.expressions.Alter` is missing before 25.11.0 (so "
-            f"`_validate_query` raises AttributeError), and `MERGE ... "
-            f"RETURNING` inside a CTE is unparseable before 25.21.0 (so the "
-            f"security suite is red) -- see MIN_SQLGLOT above"
+            f"`sqlglot.expressions.IfBlock` is missing before 29.0.0, so "
+            f"`_validate_query` raises AttributeError and the security suite "
+            f"is red at every lower version -- see MIN_SQLGLOT above"
         )
 
 
@@ -165,14 +176,14 @@ def test_version_comparison_orders_prereleases_below_the_release() -> None:
     """A `...dev0` of the floor must NOT satisfy the floor.
 
     Pins the ordering the two tests above rely on: a numeric-truncating
-    parse would make `25.21.0.dev0` compare equal to `25.21.0` and so pass
+    parse would make `29.0.0.dev0` compare equal to `29.0.0` and so pass
     a floor it is below. The two control assertions keep this from passing
     vacuously if `_version` ever stops comparing at all.
     """
-    assert _version("25.21.0.dev0") < MIN_SQLGLOT
-    assert _version("25.20.999") < MIN_SQLGLOT
+    assert _version("29.0.0.dev0") < MIN_SQLGLOT
+    assert _version("28.10.1") < MIN_SQLGLOT
     # Controls: the release itself and a later one do satisfy the floor.
-    assert _version("25.21.0") >= MIN_SQLGLOT
+    assert _version("29.0.0") >= MIN_SQLGLOT
     assert _version("30.13.0") >= MIN_SQLGLOT
 
 
